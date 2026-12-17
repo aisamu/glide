@@ -10,6 +10,45 @@ public struct ScreenObservation: Sendable {
     public var durationMs: Double
 }
 
+/// Caches main display bounds without hopping to `MainActor` on every observation.
+final class DisplayBoundsCache: @unchecked Sendable {
+    static let shared = DisplayBoundsCache()
+    private let lock = NSLock()
+    private var cachedBounds = ScreenRect(x: 0, y: 0, width: 1440, height: 900)
+    private var cachedScale = 2.0
+    private var dirty = true
+
+    private init() {
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.invalidate()
+        }
+    }
+
+    func current() async -> (ScreenRect, Double) {
+        let fast: (ScreenRect, Double, Bool) = lock.withLock { (cachedBounds, cachedScale, dirty) }
+        if !fast.2 { return (fast.0, fast.1) }
+        let fresh = await MainActor.run { () -> (ScreenRect, Double) in
+            let s = NSScreen.main ?? NSScreen.screens.first
+            let f = s?.frame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+            return (ScreenRect(x: f.origin.x, y: f.origin.y, width: f.width, height: f.height), Double(s?.backingScaleFactor ?? 2.0))
+        }
+        lock.withLock {
+            cachedBounds = fresh.0
+            cachedScale = fresh.1
+            dirty = false
+        }
+        return fresh
+    }
+
+    func invalidate() {
+        lock.withLock { dirty = true }
+    }
+}
+
 /// Coordinates AX tree reading, ScreenCaptureKit, Accelerate tile-diff, and Apple Vision OCR.
 /// Maintains previous snapshot & tile hashes for delta prompts and stale-target verification.
 public actor PerceptionEngine {
@@ -56,11 +95,7 @@ public actor PerceptionEngine {
                 ))
             }
         }
-        let mainBounds = await MainActor.run { () -> (ScreenRect, Double) in
-            let s = NSScreen.main ?? NSScreen.screens.first
-            let f = s?.frame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
-            return (ScreenRect(x: f.origin.x, y: f.origin.y, width: f.width, height: f.height), Double(s?.backingScaleFactor ?? 2.0))
-        }
+        let mainBounds = await DisplayBoundsCache.shared.current()
 
         var merged = ax.elements
         var usedOCR = false
@@ -106,14 +141,6 @@ public actor PerceptionEngine {
             merged = assignIndices(merged)
 
             if includeImage && (!unchanged || forceFullImage || previousFrame == nil) {
-                var imgToEncode = captured.image
-                if annotateSoM {
-                    imgToEncode = ScreenCapturer.annotateSetOfMark(
-                        image: imgToEncode,
-                        elements: merged,
-                        displayBounds: displayBounds
-                    )
-                }
                 let roi: ScreenRect?
                 if !forceFullImage, let u = diff.unionNormalizedRect, (u.width * u.height) < 0.55 {
                     roi = u
@@ -121,12 +148,32 @@ public actor PerceptionEngine {
                 } else {
                     roi = nil
                 }
-                jpegData = try? ScreenCapturer.encodeJPEG(
-                    image: imgToEncode,
-                    normalizedROI: roi,
-                    maxWidth: usedROI ? min(512, config.maxImageWidth) : config.maxImageWidth,
-                    quality: config.jpegQuality
-                )
+                let targetMaxW = usedROI ? min(512, config.maxImageWidth) : config.maxImageWidth
+                if annotateSoM && roi == nil {
+                    // Downscale BEFORE drawing Set-of-Mark badges to avoid allocating/compositing a full Retina copy.
+                    let resized = ScreenCapturer.resize(image: captured.image, maxWidth: targetMaxW)
+                    let annotated = ScreenCapturer.annotateSetOfMark(
+                        image: resized,
+                        elements: merged,
+                        displayBounds: displayBounds
+                    )
+                    jpegData = try? ScreenCapturer.encodeJPEGRaw(image: annotated, quality: config.jpegQuality)
+                } else {
+                    var imgToEncode = captured.image
+                    if annotateSoM {
+                        imgToEncode = ScreenCapturer.annotateSetOfMark(
+                            image: imgToEncode,
+                            elements: merged,
+                            displayBounds: displayBounds
+                        )
+                    }
+                    jpegData = try? ScreenCapturer.encodeJPEG(
+                        image: imgToEncode,
+                        normalizedROI: roi,
+                        maxWidth: targetMaxW,
+                        quality: config.jpegQuality
+                    )
+                }
             }
 
             previousFrame = captured
@@ -170,13 +217,15 @@ public actor PerceptionEngine {
 
     private func deduplicateMerge(primary: [ScreenElement], secondary: [ScreenElement]) -> [ScreenElement] {
         var out = primary
+        let normalizedPrimary = primary.map { ($0.frame.midX, $0.frame.midY, AccessibilityReader.normalizeLabel($0.label)) }
         for ocr in secondary {
             let normOcr = AccessibilityReader.normalizeLabel(ocr.label)
             guard !normOcr.isEmpty else { continue }
-            let duplicate = primary.contains { ax in
-                let close = abs(ax.frame.midX - ocr.frame.midX) < 30 && abs(ax.frame.midY - ocr.frame.midY) < 16
-                let sameText = AccessibilityReader.normalizeLabel(ax.label).contains(normOcr) || normOcr.contains(AccessibilityReader.normalizeLabel(ax.label))
-                return close && sameText
+            let ox = ocr.frame.midX
+            let oy = ocr.frame.midY
+            let duplicate = normalizedPrimary.contains { (px, py, normAx) in
+                guard abs(px - ox) < 30 && abs(py - oy) < 16 else { return false }
+                return normAx.contains(normOcr) || normOcr.contains(normAx)
             }
             if !duplicate {
                 out.append(ocr)

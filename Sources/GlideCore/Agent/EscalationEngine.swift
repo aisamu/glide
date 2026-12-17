@@ -202,10 +202,22 @@ public actor EscalationEngine {
                         }
                     }
 
-                    // Check AXMenuBar as fast T1 fallback before touching ScreenCaptureKit/OCR.
-                    if currentSnap.pid > 0 && AccessibilityReader.findMenuItem(pid: currentSnap.pid, path: [label]) != nil {
-                        highestTier = max(highestTier, .accessibility)
-                        continue
+                    // Check AXMenuBar (using AXLiveCache title index first) before touching ScreenCaptureKit/OCR.
+                    if currentSnap.pid > 0 {
+                        let hasMenuCache = AXLiveCache.shared.hasCachedMenuTitles(pid: currentSnap.pid)
+                        if hasMenuCache {
+                            if AXLiveCache.shared.cachedMenuMatch(pid: currentSnap.pid, query: label) {
+                                highestTier = max(highestTier, .accessibility)
+                                continue
+                            }
+                        } else {
+                            let titles = AccessibilityReader.collectMenuTitles(pid: currentSnap.pid)
+                            AXLiveCache.shared.cacheMenuTitles(pid: currentSnap.pid, titles: titles)
+                            if AXLiveCache.shared.cachedMenuMatch(pid: currentSnap.pid, query: label) {
+                                highestTier = max(highestTier, .accessibility)
+                                continue
+                            }
+                        }
                     }
 
                     if !practiceMode && !currentSnap.usedOCR {

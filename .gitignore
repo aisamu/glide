@@ -10,3 +10,6 @@ node_modules/
 .env
 .env.*
 .dev.vars
+
+Bench/voice_corpus/
+*.wav

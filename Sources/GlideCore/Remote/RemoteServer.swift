@@ -43,7 +43,10 @@ public final class RemoteServer: @unchecked Sendable {
     private let powerMonitor: MacPowerMonitor
     private let videoEncoder = VideoToolboxEncoder()
     private let queue = DispatchQueue(label: "dev.glide.remote.net", qos: .userInteractive)
+    private let tileEncodeQueue = DispatchQueue(label: "dev.glide.remote.tiles", qos: .userInteractive)
     private let lock = NSLock()
+    private var pendingTileFrame: PixelBufferBox?
+    private var tileEncodeScheduled = false
 
     private var listener: NWListener?
     private var bindHost = "127.0.0.1"
@@ -491,9 +494,13 @@ public final class RemoteServer: @unchecked Sendable {
         case "keyframe":
             client.tileEncoder.requestKeyframe()
             videoEncoder.requestKeyframe()
-            if let cached = ScreenStreamCache.shared.latestFrame(for: CGMainDisplayID(), maxAge: 2.0) {
-                if client.tier == .tiles, let pkt = client.tileEncoder.encode(image: cached.image, maxWidth: client.maxWidth) {
-                    client.sendBinary(pkt, droppable: false)
+            if client.tier == .tiles,
+               let box = ScreenStreamCache.shared.latestPixelBufferBox(for: CGMainDisplayID(), maxAge: 2.0) {
+                tileEncodeQueue.async { [weak client] in
+                    guard let client else { return }
+                    if let pkt = client.tileEncoder.encode(pixelBuffer: box.buffer, maxWidth: client.maxWidth, dirtyRects: nil) {
+                        client.sendBinary(pkt, droppable: false)
+                    }
                 }
             }
 
@@ -663,8 +670,8 @@ public final class RemoteServer: @unchecked Sendable {
 
         if needsPixels && snap.state == .awake {
             if !hasSub {
-                let id = ScreenStreamCache.shared.addSubscriber { [weak self] frame, pxBox in
-                    self?.handleCapturedFrame(frame, pixelBuffer: pxBox)
+                let id = ScreenStreamCache.shared.addSubscriber { [weak self] pxBox in
+                    self?.handleCapturedFrame(pxBox)
                 }
                 lock.withLock { screenSubID = id }
             }
@@ -700,28 +707,31 @@ public final class RemoteServer: @unchecked Sendable {
         }
     }
 
-    private func handleCapturedFrame(_ frame: CapturedFrame, pixelBuffer: PixelBufferBox) {
-        let (all, codec, bitrate, vidMaxW) = lock.withLock {
-            activeDisplayBounds = frame.displayBounds
-            return (Array(clients.values), activeVideoCodec, activeVideoBitrate, activeVideoMaxWidth)
+    private func handleCapturedFrame(_ pixelBuffer: PixelBufferBox) {
+        let (hasClients, anyTiles, anyVideo, codec, bitrate, vidMaxW) = lock.withLock {
+            activeDisplayBounds = pixelBuffer.displayBounds
+            var tiles = false
+            var video = false
+            for c in clients.values {
+                if c.tier == .tiles { tiles = true }
+                else if c.tier == .video { video = true }
+            }
+            return (!clients.isEmpty, tiles, video, activeVideoCodec, activeVideoBitrate, activeVideoMaxWidth)
         }
-        guard !all.isEmpty else { return }
+        guard hasClients else { return }
 
-        var anyVideo = false
-        for c in all {
-            switch c.tier {
-            case .tiles:
-                guard c.canAcceptMediaFrame else {
-                    c.tileEncoder.requestKeyframe()
-                    continue
+        if anyTiles {
+            // Single-slot conflation: keep only the latest damaged frame so SCStream's sampleQueue never stalls.
+            let shouldSchedule: Bool = lock.withLock {
+                pendingTileFrame = pixelBuffer
+                if tileEncodeScheduled { return false }
+                tileEncodeScheduled = true
+                return true
+            }
+            if shouldSchedule {
+                tileEncodeQueue.async { [weak self] in
+                    self?.drainPendingTileFrame()
                 }
-                if let pkt = c.tileEncoder.encode(image: frame.image, maxWidth: c.maxWidth) {
-                    c.sendBinary(pkt, droppable: true)
-                }
-            case .video:
-                anyVideo = true
-            case .semantic:
-                break
             }
         }
 
@@ -734,6 +744,34 @@ public final class RemoteServer: @unchecked Sendable {
                 bitrate: bitrate,
                 codec: codec
             )
+        }
+    }
+
+    private func drainPendingTileFrame() {
+        while true {
+            let next: (PixelBufferBox?, [RemoteWSClient]) = lock.withLock {
+                guard let frame = pendingTileFrame else {
+                    tileEncodeScheduled = false
+                    return (nil, [])
+                }
+                pendingTileFrame = nil
+                let tileClients = clients.values.filter { $0.tier == .tiles }
+                return (frame, tileClients)
+            }
+            guard let box = next.0 else { return }
+            for c in next.1 {
+                guard c.canAcceptMediaFrame else {
+                    c.tileEncoder.requestKeyframe()
+                    continue
+                }
+                if let pkt = c.tileEncoder.encode(
+                    pixelBuffer: box.buffer,
+                    maxWidth: c.maxWidth,
+                    dirtyRects: box.dirtyRects
+                ) {
+                    c.sendBinary(pkt, droppable: true)
+                }
+            }
         }
     }
 

@@ -195,7 +195,7 @@ public actor FluidAudioSTT {
             .filter { $0.activationPolicy == .regular }
             .compactMap { $0.localizedName }
         let runningNames = Array(allNames.prefix(20))
-        let builtins = ["Glide", "Raycast", "Ghostty", "Figma", "Linear", "Cursor", "Antigravity", "Confetti"]
+        let builtins = ["Glide", "Raycast", "Ghostty", "Figma", "Linear", "Cursor", "Antigravity", "Confetti", "Allow once"]
         var seen = Set<String>()
         var terms: [CustomVocabularyTerm] = []
         for raw in (builtins + runningNames + extra) {

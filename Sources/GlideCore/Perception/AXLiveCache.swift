@@ -42,7 +42,12 @@ public final class AXLiveCache: @unchecked Sendable {
         kAXLayoutChangedNotification as String,
     ]
 
-    public init() {}
+    private static let debouncedNotifications: Set<String> = [
+        kAXTitleChangedNotification as String,
+        kAXLayoutChangedNotification as String,
+    ]
+
+    private var debounceWorkItem: DispatchWorkItem?
 
     /// Starts watching frontmost app switches (safe to call once at daemon/app startup).
     @MainActor
@@ -62,6 +67,8 @@ public final class AXLiveCache: @unchecked Sendable {
             attachObserver(pid: pid)
         }
     }
+
+    public init() {}
 
     public func invalidate() {
         lock.withLock { st in
@@ -112,6 +119,22 @@ public final class AXLiveCache: @unchecked Sendable {
         }
     }
 
+    public func invalidateDebounced(delay: TimeInterval = 0.1) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.debounceWorkItem?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                self?.invalidate()
+            }
+            self.debounceWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+        }
+    }
+
+    public func hasCachedMenuTitles(pid: Int32) -> Bool {
+        lock.withLock { $0.menuTitles[pid] != nil }
+    }
+
     public func cachedMenuMatch(pid: Int32, query: String) -> Bool {
         let q = AccessibilityReader.normalizeLabel(query)
         guard !q.isEmpty else { return false }
@@ -145,12 +168,7 @@ public final class AXLiveCache: @unchecked Sendable {
         }
 
         var newObs: AXObserver?
-        let cb: AXObserverCallback = { _, _, _, refcon in
-            guard let refcon else { return }
-            let cache = Unmanaged<AXLiveCache>.fromOpaque(refcon).takeUnretainedValue()
-            cache.invalidate()
-        }
-        guard AXObserverCreate(pid, cb, &newObs) == .success, let obs = newObs else { return }
+        guard AXObserverCreate(pid, glideAXObserverCallback, &newObs) == .success, let obs = newObs else { return }
         let appEl = AXUIElementCreateApplication(pid)
         let refcon = Unmanaged.passUnretained(self).toOpaque()
         for notif in Self.watchedNotifications {
@@ -160,4 +178,24 @@ public final class AXLiveCache: @unchecked Sendable {
         observer = obs
         lock.withLock { $0.observedPid = pid }
     }
+
+    fileprivate func handleObserverNotification(_ notification: CFString) {
+        let name = notification as String
+        if Self.debouncedNotifications.contains(name) {
+            invalidateDebounced()
+        } else {
+            invalidate()
+        }
+    }
+}
+
+private func glideAXObserverCallback(
+    _ observer: AXObserver,
+    _ element: AXUIElement,
+    _ notification: CFString,
+    _ refcon: UnsafeMutableRawPointer?
+) {
+    guard let refcon else { return }
+    let cache = Unmanaged<AXLiveCache>.fromOpaque(refcon).takeUnretainedValue()
+    cache.handleObserverNotification(notification)
 }

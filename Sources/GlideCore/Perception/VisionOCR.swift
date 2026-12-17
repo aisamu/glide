@@ -8,7 +8,9 @@ public enum VisionOCR {
         image: CGImage,
         displayBounds: ScreenRect,
         fast: Bool = true,
-        languages: [String] = []
+        languages: [String] = [],
+        regionOfInterest: CGRect? = nil,
+        minimumTextHeight: Float = 0.0
     ) async throws -> [ScreenElement] {
         try await withCheckedThrowingContinuation { continuation in
             let request = VNRecognizeTextRequest { req, err in
@@ -45,6 +47,12 @@ public enum VisionOCR {
             request.automaticallyDetectsLanguage = languages.isEmpty
             if !languages.isEmpty {
                 request.recognitionLanguages = languages
+            }
+            if let roi = regionOfInterest {
+                request.regionOfInterest = roi
+            }
+            if minimumTextHeight > 0 {
+                request.minimumTextHeight = minimumTextHeight
             }
             let handler = VNImageRequestHandler(cgImage: image, options: [:])
             do {

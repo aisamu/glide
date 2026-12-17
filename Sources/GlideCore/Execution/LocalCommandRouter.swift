@@ -14,12 +14,11 @@ public actor LocalCommandRouter {
         let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
-        // Strip wake-word & politeness + trailing speech punctuation (e.g. "Hey Glide, Show numbers." -> "show numbers").
-        let noWake = trimmed.replacingOccurrences(of: #"^(?:hey|hi|ok|okay)\s+glide[,\s]+"#, with: "", options: [.regularExpression, .caseInsensitive])
-        let noPunct = noWake.replacingOccurrences(of: #"[?!.。！？]+$"#, with: "", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !noPunct.isEmpty else { return nil }
-        let lower = noPunct.lowercased()
+        // Strip wake-word (including common STT slips like "glidewell"), fillers, politeness, and trailing punctuation.
+        let cleaned = stripPoliteness(trimmed)
+        guard !cleaned.isEmpty else { return nil }
+        let noPunct = cleaned
+        let lower = cleaned.lowercased()
         for wf in workflows {
             let trig = wf.trigger.lowercased().trimmingCharacters(in: .whitespaces)
             guard !trig.isEmpty else { continue }
@@ -73,7 +72,9 @@ public actor LocalCommandRouter {
             "new tab": "cmd+t",
             "reopen tab": "cmd+shift+t",
             "reload": "cmd+r",
+            "reload the page": "cmd+r",
             "refresh": "cmd+r",
+            "refresh the page": "cmd+r",
             "go back": "cmd+[",
             "go forward": "cmd+]",
             "zoom in": "cmd+=",
@@ -147,7 +148,7 @@ public actor LocalCommandRouter {
 
         // 9. Natural "where is X" / "show me X" / "point to X" -> guide overlay.
         let stripped = stripPoliteness(noPunct)
-        let guidePrefixes = ["where is ", "point to ", "point at ", "show me ", "circle ", "highlight "]
+        let guidePrefixes = ["where is ", "where's ", "point to ", "point at ", "show me ", "circle ", "highlight "]
         for p in guidePrefixes {
             if stripped.lowercased().hasPrefix(p) {
                 let target = cleanTargetNoun(String(stripped.dropFirst(p.count)))
@@ -177,7 +178,16 @@ public actor LocalCommandRouter {
         }
 
         // 11. Direct DSL grammar after politeness stripping.
+        // Guard against natural-language conversational directives like "reply to <name> saying ..."
+        // colliding with the DSL `say`/`reply` synonym; only accept explicitly quoted `say`/`speak` at T0.
         if let direct = ActionCommand.parse(line: stripped) {
+            if case .say = direct {
+                let low = stripped.lowercased()
+                let isExplicitQuoted = low.hasPrefix("say \"") || low.hasPrefix("speak \"")
+                if !isExplicitQuoted {
+                    return nil
+                }
+            }
             return remember([direct])
         }
 
@@ -187,17 +197,19 @@ public actor LocalCommandRouter {
     public func stripPoliteness(_ s: String) -> String {
         var out = s.trimmingCharacters(in: .whitespacesAndNewlines)
         let prefixes = [
-            #"^(?:hey|hi|ok|okay)\s+glide[,\s]+"#,
+            #"^(?:hey|hi|ok|okay)[,\s]+glide(?:\s*well|w\w{0,3})?[,.\s]+"#,
+            #"^(?:um|uh|er|ah|like|so|well|actually)[,\s]+"#,
             #"^(?:can|could|would|will)\s+you\s+(?:please\s+)?"#,
             #"^please\s+"#,
             #"^go\s+ahead\s+and\s+"#,
             #"^just\s+"#,
             #"^i\s+want\s+you\s+to\s+"#,
+            #"^(?:um|uh|er|ah)[,\s]+"#,
         ]
         for pattern in prefixes {
             out = out.replacingOccurrences(of: pattern, with: "", options: [.regularExpression, .caseInsensitive])
         }
-        out = out.replacingOccurrences(of: #"[?!.]+$"#, with: "", options: .regularExpression)
+        out = out.replacingOccurrences(of: #"[?!.。！？]+$"#, with: "", options: .regularExpression)
         out = out.replacingOccurrences(of: #"\s+please$"#, with: "", options: [.regularExpression, .caseInsensitive])
         return out.trimmingCharacters(in: .whitespacesAndNewlines)
     }

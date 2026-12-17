@@ -1,0 +1,4 @@
+module CFastJPEG {
+    header "fjpeg.h"
+    export *
+}

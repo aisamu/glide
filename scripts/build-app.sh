@@ -18,9 +18,14 @@ if [[ -d "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/include/c++/v1
   CXX_FLAGS=(-Xcxx -isystem -Xcxx /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/include/c++/v1)
 fi
 
+CC_FLAGS=(-Xcc -O3)
+if [[ "$(uname -m)" == "arm64" ]]; then
+  CC_FLAGS+=(-Xcc -mcpu=native)
+fi
+
 echo "Building Glide release binaries..."
 cd "$ROOT_DIR"
-"$SWIFT" build -c release "${CXX_FLAGS[@]}"
+"$SWIFT" build -c release "${CC_FLAGS[@]}" "${CXX_FLAGS[@]}"
 
 BIN_DIR="$("$SWIFT" build -c release --show-bin-path)"
 

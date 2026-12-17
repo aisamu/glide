@@ -18,25 +18,44 @@ public struct CapturedFrame: Sendable {
 public struct PixelBufferBox: @unchecked Sendable {
     public let buffer: CVPixelBuffer
     public let pts: CMTime
-    public init(_ buffer: CVPixelBuffer, pts: CMTime) {
+    public let displayBounds: ScreenRect
+    public let scaleFactor: Double
+    public let timestamp: Date
+    public let dirtyRects: [ScreenRect]?
+
+    public init(
+        _ buffer: CVPixelBuffer,
+        pts: CMTime,
+        displayBounds: ScreenRect = ScreenRect(x: 0, y: 0, width: 1440, height: 900),
+        scaleFactor: Double = 2.0,
+        timestamp: Date = Date(),
+        dirtyRects: [ScreenRect]? = nil
+    ) {
         self.buffer = buffer
         self.pts = pts
+        self.displayBounds = displayBounds
+        self.scaleFactor = scaleFactor
+        self.timestamp = timestamp
+        self.dirtyRects = dirtyRects
     }
 }
 
-public typealias ScreenFrameSubscriber = @Sendable (CapturedFrame, PixelBufferBox) -> Void
+public typealias ScreenFrameSubscriber = @Sendable (PixelBufferBox) -> Void
 
 /// Persistent idle `SCStream` holder backed by zero-copy `CVPixelBuffer`/`IOSurface`.
-/// Returns the latest frame in <1 ms instead of tearing up/down `SCScreenshotManager.captureImage` (~40-60 ms).
+/// Converts to `CGImage` lazily on demand (so remote mirror subscribers pay zero CoreImage cost).
 /// Auto-stops after 60 idle seconds when no remote mirror subscribers are active, for 0% idle CPU/GPU.
 public final class ScreenStreamCache: NSObject, SCStreamOutput, @unchecked Sendable {
     public static let shared = ScreenStreamCache()
 
     private let lock = NSLock()
+    private var latestPixelBuffer: CVPixelBuffer?
     private var latestImage: CGImage?
     private var latestBounds = ScreenRect(x: 0, y: 0, width: 1440, height: 900)
     private var latestScale = 2.0
     private var latestTime = Date.distantPast
+    private var latestPTS = CMTime.zero
+    private var latestDirtyRects: [ScreenRect]?
     private var displayID: CGDirectDisplayID = 0
     private var lastAccess = Date.distantPast
     private var stream: SCStream?
@@ -52,13 +71,43 @@ public final class ScreenStreamCache: NSObject, SCStreamOutput, @unchecked Senda
 
     public func latestFrame(for targetDisplayID: CGDirectDisplayID, maxAge: TimeInterval = 0.5) -> CapturedFrame? {
         let now = Date()
-        lock.lock()
-        defer { lock.unlock() }
-        lastAccess = now
-        guard displayID == targetDisplayID,
-              let img = latestImage,
-              now.timeIntervalSince(latestTime) <= maxAge else { return nil }
-        return CapturedFrame(image: img, displayBounds: latestBounds, scaleFactor: latestScale, timestamp: latestTime)
+        let snapshot: (CGImage?, CVPixelBuffer?, ScreenRect, Double, Date) = lock.withLock {
+            lastAccess = now
+            guard displayID == targetDisplayID, now.timeIntervalSince(latestTime) <= maxAge else {
+                return (nil, nil, latestBounds, latestScale, latestTime)
+            }
+            return (latestImage, latestPixelBuffer, latestBounds, latestScale, latestTime)
+        }
+        if let img = snapshot.0 {
+            return CapturedFrame(image: img, displayBounds: snapshot.2, scaleFactor: snapshot.3, timestamp: snapshot.4)
+        }
+        guard let buf = snapshot.1 else { return nil }
+        let ci = CIImage(cvPixelBuffer: buf)
+        guard let cg = ciContext.createCGImage(ci, from: ci.extent) else { return nil }
+        lock.withLock {
+            if latestTime == snapshot.4 && latestImage == nil {
+                latestImage = cg
+            }
+        }
+        return CapturedFrame(image: cg, displayBounds: snapshot.2, scaleFactor: snapshot.3, timestamp: snapshot.4)
+    }
+
+    public func latestPixelBufferBox(for targetDisplayID: CGDirectDisplayID, maxAge: TimeInterval = 0.5) -> PixelBufferBox? {
+        let now = Date()
+        return lock.withLock {
+            lastAccess = now
+            guard displayID == targetDisplayID,
+                  let buf = latestPixelBuffer,
+                  now.timeIntervalSince(latestTime) <= maxAge else { return nil }
+            return PixelBufferBox(
+                buf,
+                pts: latestPTS,
+                displayBounds: latestBounds,
+                scaleFactor: latestScale,
+                timestamp: latestTime,
+                dirtyRects: latestDirtyRects
+            )
+        }
     }
 
     private func withStateLock<T>(_ body: () -> T) -> T {
@@ -168,6 +217,8 @@ public final class ScreenStreamCache: NSObject, SCStreamOutput, @unchecked Senda
             let s = stream
             stream = nil
             latestImage = nil
+            latestPixelBuffer = nil
+            latestDirtyRects = nil
             return s
         }
         if let old {
@@ -178,28 +229,65 @@ public final class ScreenStreamCache: NSObject, SCStreamOutput, @unchecked Senda
     public func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen, sampleBuffer.isValid else { return }
         // Only forward complete damaged frames (skip idle/blank status buffers so idle = 0 bytes/sec).
-        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
-           let statusRaw = attachments.first?[.status] as? Int,
+        let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]]
+        let firstAttachment = attachments?.first
+        if let statusRaw = firstAttachment?[.status] as? Int,
            let status = SCFrameStatus(rawValue: statusRaw),
            status != .complete {
             return
         }
         guard let buf = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        let ci = CIImage(cvPixelBuffer: buf)
-        guard let cg = ciContext.createCGImage(ci, from: ci.extent) else { return }
+        let bufW = Double(max(1, CVPixelBufferGetWidth(buf)))
+        let bufH = Double(max(1, CVPixelBufferGetHeight(buf)))
+        let dirtyRects = Self.extractNormalizedDirtyRects(from: firstAttachment, width: bufW, height: bufH)
+
         let now = Date()
-        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        let rawPTS = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        let pts = rawPTS.isValid ? rawPTS : CMTime(seconds: now.timeIntervalSinceReferenceDate, preferredTimescale: 600)
         let (bounds, scale, subs): (ScreenRect, Double, [ScreenFrameSubscriber]) = withStateLock {
-            latestImage = cg
+            latestPixelBuffer = buf
+            latestImage = nil
             latestTime = now
+            latestPTS = pts
+            latestDirtyRects = dirtyRects
             return (latestBounds, latestScale, Array(subscribers.values))
         }
         guard !subs.isEmpty else { return }
-        let frame = CapturedFrame(image: cg, displayBounds: bounds, scaleFactor: scale, timestamp: now)
-        let box = PixelBufferBox(buf, pts: pts.isValid ? pts : CMTime(seconds: now.timeIntervalSinceReferenceDate, preferredTimescale: 600))
+        let box = PixelBufferBox(
+            buf,
+            pts: pts,
+            displayBounds: bounds,
+            scaleFactor: scale,
+            timestamp: now,
+            dirtyRects: dirtyRects
+        )
         for sub in subs {
-            sub(frame, box)
+            sub(box)
         }
+    }
+
+    private static func extractNormalizedDirtyRects(
+        from attachment: [SCStreamFrameInfo: Any]?,
+        width: Double,
+        height: Double
+    ) -> [ScreenRect]? {
+        guard let rawList = attachment?[.dirtyRects] as? [Any], !rawList.isEmpty else { return nil }
+        var out: [ScreenRect] = []
+        out.reserveCapacity(rawList.count)
+        for item in rawList {
+            guard let dict = item as? NSDictionary else { continue }
+            var r = CGRect.zero
+            guard CGRectMakeWithDictionaryRepresentation(dict as CFDictionary, &r) else { continue }
+            guard r.width > 0, r.height > 0 else { continue }
+            let nx = max(0, min(1, r.origin.x / width))
+            let ny = max(0, min(1, r.origin.y / height))
+            let nw = max(0, min(1 - nx, r.size.width / width))
+            let nh = max(0, min(1 - ny, r.size.height / height))
+            if nw > 0 && nh > 0 {
+                out.append(ScreenRect(x: nx, y: ny, width: nw, height: nh))
+            }
+        }
+        return out.isEmpty ? nil : out
     }
 
     private func scheduleIdleStop() {
@@ -244,21 +332,18 @@ public enum ScreenCapturer {
         guard CGPreflightScreenCaptureAccess() else {
             throw CaptureError.permissionDenied
         }
+        // Fast path: check persistent SCStream cache BEFORE calling SCShareableContent (~10-30 ms IPC).
+        let fastDisplayID = activeDisplayIDUnderCursor()
+        if let cached = ScreenStreamCache.shared.latestFrame(for: fastDisplayID, maxAge: 0.5) {
+            return cached
+        }
+
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        let mouseLocation = await MainActor.run { NSEvent.mouseLocation }
-        let mainHeight = await MainActor.run { NSScreen.screens.first?.frame.height ?? 900 }
-        let flippedMouseY = mainHeight - mouseLocation.y
-
-        let display = content.displays.first { d in
-            let r = d.frame
-            return mouseLocation.x >= r.minX && mouseLocation.x <= r.maxX &&
-                flippedMouseY >= r.minY && flippedMouseY <= r.maxY
-        } ?? content.displays.first
-
+        let display = content.displays.first { $0.displayID == fastDisplayID } ?? content.displays.first
         guard let display else { throw CaptureError.noDisplay }
 
-        // Fast path: <1 ms from the persistent idle SCStream IOSurface cache.
-        if let cached = ScreenStreamCache.shared.latestFrame(for: display.displayID, maxAge: 0.5) {
+        if display.displayID != fastDisplayID,
+           let cached = ScreenStreamCache.shared.latestFrame(for: display.displayID, maxAge: 0.5) {
             return cached
         }
 
@@ -332,8 +417,21 @@ public enum ScreenCapturer {
         return ctx.makeImage() ?? image
     }
 
-    /// Encodes a `CGImage` directly to JPEG without resizing.
+    /// Encodes a `CGImage` directly to JPEG without resizing using vendored `fastlibjpeg`
+    /// (falling back to ImageIO only on unexpected failure).
     public static func encodeJPEGRaw(image: CGImage, quality: Double = 0.68) throws -> Data {
+        let q = max(1, min(100, Int((quality * 100.0).rounded())))
+        if let fast = FastJPEGEncoder.shared.encodeCGImage(
+            image,
+            options: FastJPEGEncoder.Options(quality: q, subsampling: .yuv420, optimizeCoding: true)
+        ) {
+            return fast
+        }
+        return try encodeJPEGRawImageIO(image: image, quality: quality)
+    }
+
+    /// Legacy ImageIO JPEG encoder (kept as fallback and for A/B benchmarking against `fastlibjpeg`).
+    public static func encodeJPEGRawImageIO(image: CGImage, quality: Double = 0.68) throws -> Data {
         let data = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else {
             throw CaptureError.encodingFailed
@@ -344,6 +442,17 @@ public enum ScreenCapturer {
             throw CaptureError.encodingFailed
         }
         return data as Data
+    }
+
+    /// Returns the display ID under the current mouse cursor without `SCShareableContent` or `MainActor` hops.
+    private static func activeDisplayIDUnderCursor() -> CGDirectDisplayID {
+        let loc = CGEvent(source: nil)?.location ?? .zero
+        var dID: CGDirectDisplayID = CGMainDisplayID()
+        var count: UInt32 = 0
+        if CGGetDisplaysWithPoint(loc, 1, &dID, &count) == .success, count > 0 {
+            return dID
+        }
+        return CGMainDisplayID()
     }
 
     /// Downscales (and optionally crops to a normalized ROI) and encodes a compact JPEG.
@@ -387,16 +496,7 @@ public enum ScreenCapturer {
             }
         }
 
-        let data = NSMutableData()
-        guard let dest = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else {
-            throw CaptureError.encodingFailed
-        }
-        let opts = [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary
-        CGImageDestinationAddImage(dest, working, opts)
-        guard CGImageDestinationFinalize(dest) else {
-            throw CaptureError.encodingFailed
-        }
-        return data as Data
+        return try encodeJPEGRaw(image: working, quality: quality)
     }
 
     /// Draws subtle numbered Set-of-Mark (SoM) badges onto an image copy only when escalating to Tier 5 Vision.

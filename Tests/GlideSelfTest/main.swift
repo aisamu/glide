@@ -3,6 +3,7 @@ import CoreMedia
 import CoreVideo
 import Foundation
 import GlideCore
+import ImageIO
 
 @main
 @MainActor
@@ -30,6 +31,8 @@ struct GlideSelfTest {
         await testRemoteAuthAndBindHost()
         testWebSocketAndHTTPCoding()
         testTileDiffEncoder()
+        testFastJPEGEncoder()
+        await testStateStoreCache()
         testVideoToolboxEncoder()
         testConfigBackwardCompat()
         testRemoteServerRejectsWildcard()
@@ -296,6 +299,105 @@ struct GlideSelfTest {
         enc.requestKeyframe()
         let kf = enc.encode(image: img2, maxWidth: 320)
         expect(kf?.first == RemoteBinaryType.fullJPEG.rawValue, "requestKeyframe forces 0x01 full JPEG")
+    }
+
+    static func testFastJPEGEncoder() {
+        expect(!FastJPEGEncoder.activeISA.isEmpty, "FastJPEGEncoder reports active ISA (\(FastJPEGEncoder.activeISA))")
+
+        let w = 128, h = 96
+        let stride = w * 4 + 32 // padded stride
+        var bgra = [UInt8](repeating: 0, count: stride * h)
+        for y in 0..<h {
+            for x in 0..<w {
+                let o = y * stride + x * 4
+                bgra[o] = UInt8((x * 2) & 0xFF)
+                bgra[o + 1] = UInt8((y * 2) & 0xFF)
+                bgra[o + 2] = UInt8(((x + y)) & 0xFF)
+                bgra[o + 3] = 255
+            }
+        }
+
+        let enc = FastJPEGEncoder()
+        let jpg420 = bgra.withUnsafeBufferPointer { buf in
+            enc.encodeRaw(
+                baseAddress: buf.baseAddress!,
+                width: w, height: h, stride: stride,
+                pixelFormat: .bgra,
+                options: .init(quality: 80, subsampling: .yuv420, optimizeCoding: true)
+            )
+        }
+        expect(jpg420 != nil && jpg420!.count > 100, "FastJPEGEncoder encodes padded BGRA 4:2:0 opt")
+        if let d = jpg420 {
+            expect(d[0] == 0xFF && d[1] == 0xD8 && d[d.count - 2] == 0xFF && d[d.count - 1] == 0xD9, "valid JPEG SOI/EOI markers")
+            let src = CGImageSourceCreateWithData(d as CFData, nil)
+            let decoded = src.flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }
+            expect(decoded?.width == w && decoded?.height == h, "ImageIO decodes fastlibjpeg output cleanly")
+        }
+
+        // Strided sub-rect tile encode at offset (16, 16), size (64, 48).
+        let jpg444 = bgra.withUnsafeBufferPointer { buf in
+            enc.encodeRaw(
+                baseAddress: buf.baseAddress!.advanced(by: 16 * stride + 16 * 4),
+                width: 64, height: 48, stride: stride,
+                pixelFormat: .bgra,
+                options: .init(quality: 85, subsampling: .yuv444, optimizeCoding: true)
+            )
+        }
+        if let d = jpg444, let src = CGImageSourceCreateWithData(d as CFData, nil),
+           let decoded = CGImageSourceCreateImageAtIndex(src, 0, nil) {
+            expect(decoded.width == 64 && decoded.height == 48, "strided sub-rect 4:4:4 tile decodes to 64x48")
+        } else {
+            expect(false, "strided sub-rect 4:4:4 tile decode")
+        }
+
+        // CVPixelBuffer direct path.
+        var pb: CVPixelBuffer?
+        let rc = CVPixelBufferCreate(kCFAllocatorDefault, w, h, kCVPixelFormatType_32BGRA, nil, &pb)
+        expect(rc == kCVReturnSuccess && pb != nil, "create CVPixelBuffer for TileDiffEncoder")
+        if let pb {
+            let td = TileDiffEncoder(config: .init(cols: 4, rows: 4, maxWidth: 128, coalesceTiles: true, useDirtyRects: false))
+            let pkt1 = td.encode(pixelBuffer: pb)
+            expect(pkt1?.first == RemoteBinaryType.fullJPEG.rawValue, "TileDiffEncoder CVPixelBuffer first frame is fullJPEG")
+            let pktIdle = td.encode(pixelBuffer: pb)
+            expect(pktIdle == nil, "TileDiffEncoder CVPixelBuffer idle returns nil")
+
+            // Modify two adjacent horizontal tiles (0,0) and (1,0) -> should coalesce into 1 rect of width 64.
+            CVPixelBufferLockBaseAddress(pb, [])
+            if let base = CVPixelBufferGetBaseAddress(pb)?.assumingMemoryBound(to: UInt8.self) {
+                let s = CVPixelBufferGetBytesPerRow(pb)
+                for y in 0..<24 {
+                    for x in 0..<64 {
+                        let o = y * s + x * 4
+                        let v: UInt8 = ((x / 2 + y / 2) % 2 == 0) ? 240 : 15
+                        base[o] = v; base[o + 1] = 255 &- v; base[o + 2] = v; base[o + 3] = 255
+                    }
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(pb, [])
+            let pkt2 = td.encode(pixelBuffer: pb)
+            expect(pkt2?.first == RemoteBinaryType.tilePatch.rawValue, "TileDiffEncoder CVPixelBuffer edit emits tilePatch")
+            if let p = pkt2, p.count >= 12 {
+                let count = p[3]
+                let tw = (UInt16(p[8]) << 8) | UInt16(p[9])
+                expect(count == 1 && tw == 64, "adjacent horizontal dirty tiles coalesce into 1 rect (count=\(count), tw=\(tw))")
+            }
+        }
+    }
+
+    static func testStateStoreCache() async {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("glide-cache-\(UUID().uuidString)")
+        let store = StateStore(baseDirectory: tmp)
+        var cfg = await store.loadConfig()
+        expect(cfg.maxImageWidth > 0, "StateStore loads default config")
+        cfg.maxImageWidth = 912
+        try? await store.saveConfig(cfg)
+        let reloaded = await store.loadConfig()
+        expect(reloaded.maxImageWidth == 912, "StateStore cache reflects saved config")
+        // Verify another instance reading disk sees the same update.
+        let store2 = StateStore(baseDirectory: tmp)
+        let fromDisk = await store2.loadConfig()
+        expect(fromDisk.maxImageWidth == 912, "StateStore persists updated config to disk")
+        try? FileManager.default.removeItem(at: tmp)
     }
 
     static func testVideoToolboxEncoder() {

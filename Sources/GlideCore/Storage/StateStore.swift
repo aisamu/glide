@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Persists ONLY config, remembered preferences, saved workflows, per-app notes, and six-clock telemetry.
@@ -11,6 +12,17 @@ public actor StateStore {
     private let telemetryURL: URL
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
+
+    private struct FileStamp: Equatable {
+        let mtimeSec: Int
+        let mtimeNsec: Int
+        let size: Int64
+    }
+
+    private var cachedConfig: GlideConfig?
+    private var cachedConfigStamp: FileStamp?
+    private var cachedWorkflows: [SavedWorkflow]?
+    private var cachedWorkflowsStamp: FileStamp?
 
     public init(baseDirectory: URL? = nil) {
         let dir = baseDirectory ?? {
@@ -37,24 +49,50 @@ public actor StateStore {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     }
 
+    private static func fileStamp(for url: URL) -> FileStamp? {
+        var st = stat()
+        guard stat(url.path, &st) == 0 else { return nil }
+        return FileStamp(mtimeSec: st.st_mtimespec.tv_sec, mtimeNsec: st.st_mtimespec.tv_nsec, size: st.st_size)
+    }
+
     public func loadConfig() -> GlideConfig {
-        guard let data = try? Data(contentsOf: configURL),
-              let cfg = try? decoder.decode(GlideConfig.self, from: data) else {
-            return .defaultConfig()
+        let stamp = Self.fileStamp(for: configURL)
+        if let cached = cachedConfig, stamp == cachedConfigStamp {
+            return cached
         }
+        let cfg: GlideConfig
+        if let data = try? Data(contentsOf: configURL),
+           let decoded = try? decoder.decode(GlideConfig.self, from: data) {
+            cfg = decoded
+        } else {
+            cfg = .defaultConfig()
+        }
+        cachedConfig = cfg
+        cachedConfigStamp = stamp
         return cfg
     }
 
     public func saveConfig(_ config: GlideConfig) throws {
         let data = try encoder.encode(config)
         try writePrivate(data, to: configURL)
+        cachedConfig = config
+        cachedConfigStamp = Self.fileStamp(for: configURL)
     }
 
     public func loadWorkflows() -> [SavedWorkflow] {
-        guard let data = try? Data(contentsOf: workflowsURL),
-              let items = try? decoder.decode([SavedWorkflow].self, from: data) else {
-            return Self.defaultWorkflows
+        let stamp = Self.fileStamp(for: workflowsURL)
+        if let cached = cachedWorkflows, stamp == cachedWorkflowsStamp {
+            return cached
         }
+        let items: [SavedWorkflow]
+        if let data = try? Data(contentsOf: workflowsURL),
+           let decoded = try? decoder.decode([SavedWorkflow].self, from: data) {
+            items = decoded
+        } else {
+            items = Self.defaultWorkflows
+        }
+        cachedWorkflows = items
+        cachedWorkflowsStamp = stamp
         return items
     }
 
@@ -67,6 +105,8 @@ public actor StateStore {
         }
         let data = try encoder.encode(all)
         try writePrivate(data, to: workflowsURL)
+        cachedWorkflows = all
+        cachedWorkflowsStamp = Self.fileStamp(for: workflowsURL)
     }
 
     public func deleteWorkflow(id: String) throws {
@@ -74,6 +114,8 @@ public actor StateStore {
         all.removeAll { $0.id == id || $0.name.lowercased() == id.lowercased() || $0.trigger.lowercased() == id.lowercased() }
         let data = try encoder.encode(all)
         try writePrivate(data, to: workflowsURL)
+        cachedWorkflows = all
+        cachedWorkflowsStamp = Self.fileStamp(for: workflowsURL)
     }
 
     public func loadAppNotes(for appName: String? = nil) -> [AppNote] {

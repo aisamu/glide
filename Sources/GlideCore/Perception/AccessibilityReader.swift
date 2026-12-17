@@ -21,6 +21,24 @@ public enum AccessibilityReader {
         "AXStaticText", "AXHeading", "AXCell", "AXRow", "AXImage",
     ]
 
+    nonisolated(unsafe) private static let pass1Attrs: CFArray = [
+        kAXRoleAttribute,
+        kAXSubroleAttribute,
+        kAXHiddenAttribute,
+        kAXChildrenAttribute,
+    ] as CFArray
+
+    nonisolated(unsafe) private static let pass2Attrs: CFArray = [
+        kAXPositionAttribute,
+        kAXSizeAttribute,
+        kAXTitleAttribute,
+        kAXDescriptionAttribute,
+        "AXPlaceholderValue",
+        kAXHelpAttribute,
+        kAXValueAttribute,
+        kAXEnabledAttribute,
+    ] as CFArray
+
     public static func frontmostApp() -> NSRunningApplication? {
         NSWorkspace.shared.frontmostApplication
     }
@@ -82,26 +100,39 @@ public enum AccessibilityReader {
             visited += 1
             if depth > maxDepth { continue }
 
-            let role = copyString(node, attr: kAXRoleAttribute as CFString) ?? ""
-            let subrole = copyString(node, attr: kAXSubroleAttribute as CFString) ?? ""
+            let p1 = copyMultiple(node, attrs: pass1Attrs)
+            let role = (p1[0] as? String) ?? ""
+            let subrole = (p1[1] as? String) ?? ""
+            if (p1[2] as? Bool) == true { continue }
+
             let isSecure = role == "AXSecureTextField" || subrole == "AXSecureTextField"
             let isInteractive = interactiveRoles.contains(role)
             let isReadable = includeStaticText && readableRoles.contains(role)
 
             if isInteractive || isReadable {
-                if let frame = copyFrame(node), frame.width >= 4, frame.height >= 4 {
-                    let title = copyString(node, attr: kAXTitleAttribute as CFString) ?? ""
-                    let desc = copyString(node, attr: kAXDescriptionAttribute as CFString) ?? ""
-                    let placeholder = copyString(node, attr: "AXPlaceholderValue" as CFString) ?? ""
-                    let help = copyString(node, attr: kAXHelpAttribute as CFString) ?? ""
-                    let rawVal = isSecure ? nil : copyValueString(node)
+                let p2 = copyMultiple(node, attrs: pass2Attrs)
+                if let frame = extractFrame(posRef: p2[0], sizeRef: p2[1]), frame.width >= 4, frame.height >= 4 {
+                    let title = (p2[2] as? String) ?? ""
+                    let desc = (p2[3] as? String) ?? ""
+                    let placeholder = (p2[4] as? String) ?? ""
+                    let help = (p2[5] as? String) ?? ""
+                    let rawVal: String?
+                    if isSecure {
+                        rawVal = nil
+                    } else if let s = p2[6] as? String {
+                        rawVal = s
+                    } else if let n = p2[6] as? NSNumber {
+                        rawVal = n.stringValue
+                    } else {
+                        rawVal = nil
+                    }
 
                     let label = [title, desc, placeholder, (role == "AXStaticText" ? (rawVal ?? "") : ""), help]
                         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                         .first { !$0.isEmpty } ?? ""
 
                     if !label.isEmpty || isInteractive {
-                        let enabled = copyBool(node, attr: kAXEnabledAttribute as CFString) ?? true
+                        let enabled = (p2[7] as? Bool) ?? true
                         let isFocused = focusedElementRef.map { CFEqual($0, node) } ?? false
                         results.append(ScreenElement(
                             index: 0,
@@ -119,7 +150,7 @@ public enum AccessibilityReader {
             }
 
             if depth < maxDepth {
-                let children = copyChildren(node)
+                let children = (p1[3] as? [AXUIElement]) ?? []
                 for child in children.prefix(80) {
                     queue.append((child, depth + 1))
                 }
@@ -128,6 +159,34 @@ public enum AccessibilityReader {
 
         return (appName, bundleID, pid, windowTitle, focusedIsSecure, results)
     }
+
+    /// Collects normalized titles of all `AXMenuItem` entries in the app's menu bar for `AXLiveCache`.
+    public static func collectMenuTitles(pid: Int32) -> [String] {
+        let appEl = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appEl, 0.25)
+        guard let menuBar = copyElement(appEl, attr: kAXMenuBarAttribute as CFString) else { return [] }
+        var titles: [String] = []
+        collectMenuTitlesRecursive(root: menuBar, depth: 0, into: &titles)
+        return titles
+    }
+
+    private static func collectMenuTitlesRecursive(root: AXUIElement, depth: Int, into out: inout [String]) {
+        guard depth < 4, out.count < 400 else { return }
+        for child in menuChildren(of: root) {
+            let p1 = copyMultiple(child, attrs: menuAttrPair)
+            let role = (p1[0] as? String) ?? ""
+            if role == "AXMenuItem", let rawTitle = p1[1] as? String {
+                let norm = normalizeLabel(rawTitle)
+                if !norm.isEmpty { out.append(norm) }
+            }
+            collectMenuTitlesRecursive(root: child, depth: depth + 1, into: &out)
+        }
+    }
+
+    nonisolated(unsafe) private static let menuAttrPair: CFArray = [
+        kAXRoleAttribute,
+        kAXTitleAttribute,
+    ] as CFArray
 
     /// Walks the frontmost app's AXMenuBar without opening any visual menus (~5-12 ms).
     public static func findMenuItem(pid: Int32, path: [String]) -> AXUIElement? {
@@ -286,6 +345,37 @@ public enum AccessibilityReader {
         guard AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &ref) == .success,
               let arr = ref as? [AXUIElement] else { return [] }
         return arr
+    }
+
+    static func copyMultiple(_ el: AXUIElement, attrs: CFArray) -> [CFTypeRef?] {
+        let count = CFArrayGetCount(attrs)
+        var outRef: CFArray?
+        let err = AXUIElementCopyMultipleAttributeValues(el, attrs, AXCopyMultipleAttributeOptions(rawValue: 0), &outRef)
+        guard err == .success, let arr = outRef, CFArrayGetCount(arr) == count else {
+            return [CFTypeRef?](repeating: nil, count: count)
+        }
+        var result = [CFTypeRef?](repeating: nil, count: count)
+        for i in 0..<count {
+            guard let ptr = CFArrayGetValueAtIndex(arr, i) else { continue }
+            let val = Unmanaged<AnyObject>.fromOpaque(ptr).takeUnretainedValue()
+            if CFGetTypeID(val) == AXValueGetTypeID() {
+                let axv = val as! AXValue
+                if AXValueGetType(axv) == .axError { continue }
+            }
+            result[i] = val
+        }
+        return result
+    }
+
+    static func extractFrame(posRef: CFTypeRef?, sizeRef: CFTypeRef?) -> ScreenRect? {
+        guard let posVal = posRef, let sizeVal = sizeRef,
+              CFGetTypeID(posVal) == AXValueGetTypeID(),
+              CFGetTypeID(sizeVal) == AXValueGetTypeID() else { return nil }
+        var point = CGPoint.zero
+        var size = CGSize.zero
+        guard AXValueGetValue(posVal as! AXValue, .cgPoint, &point),
+              AXValueGetValue(sizeVal as! AXValue, .cgSize, &size) else { return nil }
+        return ScreenRect(x: point.x, y: point.y, width: size.width, height: size.height)
     }
 
     static func copyFrame(_ el: AXUIElement) -> ScreenRect? {
