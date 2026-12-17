@@ -1,0 +1,248 @@
+import AppKit
+import GlideCore
+import SwiftUI
+
+/// Manages transparent, notch-safe, screen-share-invisible (`sharingType = .none`) floating `NSPanel`s.
+@MainActor
+final class OverlayController: OverlaySink, DaemonUIHandler {
+    let model = OverlayModel()
+    private var pillPanel: NSPanel?
+    private var canvasPanel: NSPanel?
+    private let engine: EscalationEngine
+    private let voice = VoiceEngine()
+    private let speaker = SpeechSpeaker()
+
+    init(engine: EscalationEngine) {
+        self.engine = engine
+        wireVoice()
+    }
+
+    func setupPanels() {
+        guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
+        let vis = screen.visibleFrame
+
+        // Floating pill positioned safely below menu bar & notch at top-right.
+        let pillRect = NSRect(x: vis.maxX - 404, y: vis.maxY - 190, width: 396, height: 180)
+        let pill = NSPanel(
+            contentRect: pillRect,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        pill.isOpaque = false
+        pill.backgroundColor = .clear
+        pill.hasShadow = false
+        pill.level = .floating
+        pill.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        pill.isMovableByWindowBackground = true
+        // Invisible to screen sharing/recordings by default; set GLIDE_CAPTURE_OVERLAY=1 when recording demos.
+        let hideFromCapture = ProcessInfo.processInfo.environment["GLIDE_CAPTURE_OVERLAY"] != "1"
+        pill.sharingType = hideFromCapture ? .none : .readOnly
+
+        let view = FloatingPillView(
+            model: model,
+            onSubmit: { [weak self] text in self?.submit(text) },
+            onToggleVoice: { [weak self] in self?.toggleVoice() },
+            onStop: { [weak self] in self?.stopAll() },
+            onApprove: { [weak self] cmd in self?.approve(cmd) },
+            onDeny: { [weak self] in
+                self?.model.pendingCommand = nil
+                self?.model.pendingReason = nil
+                self?.model.replyText = "Cancelled."
+            }
+        )
+        pill.contentView = NSHostingView(rootView: view)
+        pillPanel = pill
+
+        // Full-screen click-through overlay canvas for numbered hints & guide arrows/rings.
+        let canvas = NSPanel(
+            contentRect: screen.frame,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        canvas.isOpaque = false
+        canvas.backgroundColor = .clear
+        canvas.hasShadow = false
+        canvas.ignoresMouseEvents = true
+        canvas.level = .screenSaver
+        canvas.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        canvas.sharingType = hideFromCapture ? .none : .readOnly
+        canvas.contentView = NSHostingView(rootView: AnnotationsCanvasView(model: model, screenOrigin: screen.frame.origin))
+        canvasPanel = canvas
+    }
+
+    func showPill(expanded: Bool = false) {
+        if pillPanel == nil { setupPanels() }
+        model.isExpanded = expanded
+        pillPanel?.orderFrontRegardless()
+        if expanded {
+            pillPanel?.makeKey()
+        }
+    }
+
+    func hidePill() {
+        pillPanel?.orderOut(nil)
+    }
+
+    func startPTT() {
+        guard !voice.isListening else { return }
+        speaker.stop()
+        Task {
+            await engine.cancel()
+            let cfg = await engine.store.loadConfig()
+            await MainActor.run {
+                self.showPill(expanded: false)
+                do {
+                    try self.voice.start(config: cfg, pushToTalk: true)
+                } catch {
+                    self.model.replyText = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    func stopPTT() {
+        guard voice.isListening else { return }
+        voice.stop(commit: true)
+    }
+
+    func toggleVoice() {
+        if voice.isListening {
+            voice.stop(commit: true)
+        } else {
+            speaker.stop()
+            Task {
+                await engine.cancel()
+                let cfg = await engine.store.loadConfig()
+                await MainActor.run {
+                    self.showPill(expanded: false)
+                    do {
+                        try self.voice.start(config: cfg)
+                    } catch {
+                        self.model.replyText = error.localizedDescription
+                    }
+                }
+            }
+        }
+    }
+
+    func stopAll() {
+        voice.stop(commit: false)
+        speaker.stop()
+        model.isWorking = false
+        model.pendingCommand = nil
+        model.pendingReason = nil
+        model.numberedElements = []
+        model.annotations = []
+        canvasPanel?.orderOut(nil)
+        Task { await engine.cancel() }
+    }
+
+    private func submit(_ text: String) {
+        model.isWorking = true
+        model.statusTitle = String(text.prefix(36))
+        model.replyText = ""
+        model.pendingCommand = nil
+        model.pendingReason = nil
+
+        Task {
+            let res = await engine.run(request: text)
+            let cfg = await engine.store.loadConfig()
+            await MainActor.run {
+                self.model.isWorking = false
+                self.model.lastTierLabel = res.tier.label
+                self.model.lastTokens = res.totalInputTokens + res.totalOutputTokens
+                self.model.pendingCommand = res.pendingCommand
+                self.model.pendingReason = res.pendingReason
+                self.model.replyText = res.summary
+                if cfg.speakReplies && res.pendingCommand == nil {
+                    self.speaker.speak(res.summary)
+                }
+            }
+        }
+    }
+
+    private func approve(_ cmd: String) {
+        model.pendingCommand = nil
+        model.pendingReason = nil
+        model.isWorking = true
+        Task {
+            let res = await engine.approveAndExecute(dslLine: cmd)
+            await MainActor.run {
+                self.model.isWorking = false
+                self.model.replyText = res.message
+            }
+        }
+    }
+
+    private func wireVoice() {
+        voice.onPartialTranscript = { [weak self] text in
+            self?.model.transcript = text
+        }
+        voice.onFinalTranscript = { [weak self] text in
+            self?.model.transcript = ""
+            self?.submit(text)
+        }
+        voice.onStateChange = { [weak self] listening in
+            self?.model.isListening = listening
+        }
+        voice.onAudioLevel = { [weak self] lvl in
+            self?.model.audioLevel = lvl
+        }
+    }
+
+    // MARK: - OverlaySink & DaemonUIHandler
+
+    nonisolated func showAnnotations(_ annotations: [GuideAnnotation]) async {
+        await MainActor.run {
+            if self.canvasPanel == nil { self.setupPanels() }
+            self.model.annotations = annotations
+            self.canvasPanel?.orderFrontRegardless()
+        }
+    }
+
+    nonisolated func showNumbers(_ elements: [ScreenElement]) async {
+        await MainActor.run {
+            if self.canvasPanel == nil { self.setupPanels() }
+            self.model.numberedElements = elements
+            self.canvasPanel?.orderFrontRegardless()
+        }
+    }
+
+    nonisolated func hideNumbers() async {
+        await MainActor.run {
+            self.model.numberedElements = []
+            if self.model.annotations.isEmpty {
+                self.canvasPanel?.orderOut(nil)
+            }
+        }
+    }
+
+    nonisolated func setStatus(title: String, active: Bool) async {
+        await MainActor.run {
+            self.model.statusTitle = title
+            self.model.isWorking = active
+        }
+    }
+
+    nonisolated func toggleOverlay(listen: Bool) async {
+        await MainActor.run {
+            if listen {
+                self.toggleVoice()
+            } else if self.pillPanel?.isVisible == true {
+                self.hidePill()
+            } else {
+                self.showPill(expanded: true)
+            }
+        }
+    }
+
+    nonisolated func clearAnnotations() async {
+        await MainActor.run {
+            self.model.annotations = []
+            self.model.numberedElements = []
+            self.canvasPanel?.orderOut(nil)
+        }
+    }
+}

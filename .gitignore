@@ -1,0 +1,12 @@
+.build/
+.swiftpm/
+dist/
+*.xcodeproj
+*.xcworkspace
+*.xcuserstate
+xcuserdata/
+node_modules/
+.DS_Store
+.env
+.env.*
+.dev.vars
