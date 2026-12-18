@@ -123,11 +123,11 @@ public enum ActionCommand: Codable, Sendable, Equatable {
 
         switch verb {
         case "click", "tap":
-            return parseClick(rest, clicks: 1, button: "left")
+            return parseClick(rest, clicks: 1, button: "left", quoted: startsQuoted(tailText))
         case "doubleclick", "dblclick", "double-click":
-            return parseClick(rest, clicks: 2, button: "left")
+            return parseClick(rest, clicks: 2, button: "left", quoted: startsQuoted(tailText))
         case "rightclick", "right-click":
-            return parseClick(rest, clicks: 1, button: "right")
+            return parseClick(rest, clicks: 1, button: "right", quoted: startsQuoted(tailText))
         case "move", "hover":
             if rest.count >= 2, let x = parseFiniteCoord(rest[0]), let y = parseFiniteCoord(rest[1]) {
                 return .move(x: x, y: y)
@@ -233,10 +233,16 @@ public enum ActionCommand: Codable, Sendable, Equatable {
         return v
     }
 
-    private static func parseClick(_ rest: [String], clicks: Int, button: String) -> ActionCommand? {
+    /// A quoted target is always a label, so `click "4"` presses the button labelled 4, not element #4.
+    private static func startsQuoted(_ tail: String) -> Bool {
+        tail.hasPrefix("\"") || tail.hasPrefix("'")
+    }
+
+    private static func parseClick(_ rest: [String], clicks: Int, button: String, quoted: Bool) -> ActionCommand? {
         guard !rest.isEmpty else { return nil }
         if rest.count == 1 {
             let tok = rest[0]
+            if quoted { return .clickLabel(tok) }
             if tok.hasPrefix("#"), let idx = Int(tok.dropFirst()) {
                 return .clickIndex(idx, clicks: clicks)
             }

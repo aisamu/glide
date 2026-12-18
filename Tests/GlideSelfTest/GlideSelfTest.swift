@@ -72,6 +72,11 @@ struct GlideSelfTest {
         expect(ActionCommand.parse(line: "click #4") == .clickIndex(4), "parse click #4")
         expect(ActionCommand.parse(line: "doubleclick 12") == .clickIndex(12, clicks: 2), "parse doubleclick 12")
         expect(ActionCommand.parse(line: "click 100 200") == .clickPoint(x: 100, y: 200), "parse click coords")
+        expect(ActionCommand.parse(line: "click \"4\"") == .clickLabel("4"), "parse quoted digit as label")
+        expect(ActionCommand.parse(line: "click '25'") == .clickLabel("25"), "parse single-quoted digits as label")
+        for cmd: ActionCommand in [.clickLabel("4"), .clickLabel("Save"), .clickIndex(4)] {
+            expect(ActionCommand.parse(line: cmd.dslLine) == cmd, "round-trip \(cmd.dslLine)")
+        }
         expect(ActionCommand.parse(line: "type \"hello world\"") == .type("hello world"), "parse quoted type")
         expect(ActionCommand.parse(line: "press cmd+shift+t") == .press("cmd+shift+t"), "parse chord")
         expect(ActionCommand.parse(line: "scroll down 8") == .scroll(direction: .down, amount: 8), "parse scroll")
