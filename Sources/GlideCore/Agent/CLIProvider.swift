@@ -73,7 +73,10 @@ public struct AppleIntelligenceProvider: ModelProvider {
             }
             let start = CFAbsoluteTimeGetCurrent()
             let session = LanguageModelSession(instructions: request.systemPrompt)
-            let response = try await session.respond(to: request.userPrompt)
+            let options = request.temperature <= 0
+                ? GenerationOptions(sampling: .greedy, maximumResponseTokens: request.maxTokens)
+                : GenerationOptions(temperature: request.temperature, maximumResponseTokens: request.maxTokens)
+            let response = try await session.respond(to: request.userPrompt, options: options)
             let text = response.content.trimmingCharacters(in: .whitespacesAndNewlines)
             return ModelResponse(
                 text: text,
