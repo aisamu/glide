@@ -1,0 +1,68 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version string (without leading v) for a dry-run artifact build"
+        required: false
+        default: "0.0.0-dev"
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos-arm64:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select newest Xcode
+        run: |
+          LATEST="$(ls -d /Applications/Xcode_*.app /Applications/Xcode.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [[ -n "$LATEST" ]]; then
+            echo "DEVELOPER_DIR=$LATEST/Contents/Developer" >> "$GITHUB_ENV"
+            sudo xcode-select -s "$LATEST/Contents/Developer"
+          fi
+          swift --version
+
+      - name: Run self-tests
+        run: swift run GlideSelfTest
+
+      - name: Build and package Glide.app
+        env:
+          GLIDE_VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.version }}
+          GLIDE_BUILD_NUMBER: ${{ github.run_number }}
+        run: ./scripts/build-app.sh --package
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: glide-macos-arm64
+          path: |
+            dist/Glide-*-macos-arm64.zip
+            dist/SHA256SUMS
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          cat <<'EOF' > /tmp/release-notes.md
+          Precompiled Apple Silicon (`arm64`) build of `Glide.app` (includes `glide` CLI at `Glide.app/Contents/Resources/bin/glide`).
+
+          > **Note:** This release is ad-hoc signed (not notarized with an Apple Developer ID yet). Move `Glide.app` to `/Applications`, run `xattr -dr com.apple.quarantine /Applications/Glide.app` (or allow via **System Settings → Privacy & Security → Open Anyway**), and grant permissions. Because ad-hoc signatures change per build, macOS may ask to re-enable Accessibility/Screen Recording permissions after upgrading.
+          EOF
+          sed -i '' 's/^          //' /tmp/release-notes.md
+          gh release create "$TAG" \
+            "dist/Glide-${VERSION}-macos-arm64.zip" \
+            "dist/SHA256SUMS" \
+            --title "Glide ${TAG}" \
+            --generate-notes \
+            --notes-file /tmp/release-notes.md

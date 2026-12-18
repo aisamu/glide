@@ -567,7 +567,7 @@ struct GlideSelfTest {
         }
         expect(!SecretScrubber.containsSecret("4111 1111 1111 1112"), "invalid Luhn card not scrubbed")
         expect(!SecretScrubber.containsSecret("DE00 3704 0044 0532 0130 00"), "invalid IBAN not scrubbed")
-        expect(SecretScrubber.scrub("https://medium.com/@samuel") == "https://medium.com/@samuel", "preserves medium.com/@user")
+        expect(SecretScrubber.scrub("https://medium.com/@example") == "https://medium.com/@example", "preserves medium.com/@user")
         expect(SecretScrubber.scrub("https://user:s3cr3t@example.com/repo") == "https://[REDACTED]@example.com/repo", "scrubs URL credentials")
         expect(SecretScrubber.scrub("curl --password mypass https://example.com").contains("--password [REDACTED]"), "scrubs --password flag")
     }

@@ -60,6 +60,22 @@ glide remote doctor           # checks Tailscale, sleep/clamshell, lock state, a
 
 ## Build, Test & Install
 
+### Precompiled Release (Apple Silicon)
+
+Download `Glide-<version>-macos-arm64.zip` and `SHA256SUMS` from [GitHub Releases](https://github.com/wrong-nebula/glide/releases):
+
+```bash
+shasum -a 256 -c SHA256SUMS
+unzip Glide-*-macos-arm64.zip
+mv Glide.app /Applications/
+xattr -dr com.apple.quarantine /Applications/Glide.app
+ln -sf /Applications/Glide.app/Contents/Resources/bin/glide ~/.local/bin/glide
+```
+
+> Releases are currently ad-hoc signed (not notarized). Moving `Glide.app` to `/Applications` avoids macOS App Translocation; you may also approve it once under **System Settings → Privacy & Security → Open Anyway**. Because ad-hoc signatures change per build, macOS may ask to re-grant Accessibility/Screen Recording permissions after upgrading.
+
+### From Source
+
 Requires macOS 14+ and Swift 6 (Xcode Command Line Tools are enough — no full Xcode required).
 
 ```bash
@@ -69,7 +85,7 @@ make bench      # warm Tier-0 & Practice latency benchmark
 make install    # builds Release dist/Glide.app -> ~/Applications & ~/.local/bin/glide
 ```
 
-To preserve macOS Accessibility/Screen Recording permissions across rebuilds instead of ad-hoc signing, pass a persistent signing identity:
+Release builds target `-mcpu=apple-m1` for portability across Apple Silicon Macs; set `GLIDE_NATIVE_CPU=1` for local host-tuned builds, or pass `--package` to emit a versioned zip and `SHA256SUMS`. To preserve macOS Accessibility/Screen Recording permissions across rebuilds instead of ad-hoc signing, pass a persistent signing identity (uses inside-out hardened-runtime signing with `scripts/Glide.entitlements`):
 
 ```bash
 GLIDE_SIGN_IDENTITY="Your Signing Cert" ./scripts/build-app.sh
