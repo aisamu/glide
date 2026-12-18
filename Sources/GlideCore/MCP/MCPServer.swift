@@ -127,7 +127,8 @@ public actor MCPServer {
         FileHandle.standardOutput.write(data)
     }
 
-    private static let toolDefinitions: [[String: Any]] = [
+    private static var toolDefinitions: [[String: Any]] {
+        [
         [
             "name": "screen_snapshot",
             "description": "Return a compact, token-efficient numbered list of visible macOS controls (AX tree, plus optional Apple Vision OCR). Uses zero pixels.",
@@ -212,4 +213,5 @@ public actor MCPServer {
             "inputSchema": ["type": "object", "properties": [:]],
         ],
     ]
+    }
 }
