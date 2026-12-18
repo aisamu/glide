@@ -11,6 +11,9 @@ final class OverlayController: OverlaySink, DaemonUIHandler {
     private let engine: EscalationEngine
     private let voice = VoiceEngine()
     private let speaker = SpeechSpeaker()
+    private let dictation = DictationSession()
+    private var lastAgentSummary = ""
+    private var earlyTranscriptNormalized: String?
 
     init(engine: EscalationEngine) {
         self.engine = engine
@@ -133,6 +136,7 @@ final class OverlayController: OverlaySink, DaemonUIHandler {
         model.isWorking = false
         model.pendingCommand = nil
         model.pendingReason = nil
+        earlyTranscriptNormalized = nil
         model.numberedElements = []
         model.annotations = []
         canvasPanel?.orderOut(nil)
@@ -156,8 +160,16 @@ final class OverlayController: OverlaySink, DaemonUIHandler {
                 self.model.pendingCommand = res.pendingCommand
                 self.model.pendingReason = res.pendingReason
                 self.model.replyText = res.summary
+                if res.pendingCommand == nil && !res.summary.isEmpty {
+                    self.lastAgentSummary = res.summary
+                }
                 if cfg.speakReplies && res.pendingCommand == nil {
-                    self.speaker.speak(res.summary)
+                    self.speaker.speak(
+                        res.summary,
+                        kokoroURL: cfg.kokoroLocalURL,
+                        voice: cfg.ttsVoice,
+                        speed: cfg.ttsRate
+                    )
                 }
             }
         }
@@ -180,15 +192,96 @@ final class OverlayController: OverlaySink, DaemonUIHandler {
         voice.onPartialTranscript = { [weak self] text in
             self?.model.transcript = text
         }
+        voice.onEarlyTranscript = { [weak self] text in
+            guard let self else { return }
+            Task { @MainActor in
+                let cfg = await self.engine.store.loadConfig()
+                guard cfg.voiceMode == .agent, cfg.earlyStart else { return }
+                if cfg.addressCheck && !SpeechAddressFilter.isAddressed(text).addressed { return }
+                if SpeechAddressFilter.isInsertAnswer(text) { return }
+                self.earlyTranscriptNormalized = SpeechAddressFilter.normalizedForComparison(text)
+                self.submit(text)
+            }
+        }
         voice.onFinalTranscript = { [weak self] text in
-            self?.model.transcript = ""
-            self?.submit(text)
+            guard let self else { return }
+            self.model.transcript = ""
+            self.handleSpokenFinal(text)
         }
         voice.onStateChange = { [weak self] listening in
             self?.model.isListening = listening
+            if listening {
+                self?.earlyTranscriptNormalized = nil
+                self?.dictation.reset()
+            }
         }
         voice.onAudioLevel = { [weak self] lvl in
             self?.model.audioLevel = lvl
+        }
+    }
+
+    private func handleSpokenFinal(_ text: String) {
+        let early = earlyTranscriptNormalized
+        earlyTranscriptNormalized = nil
+
+        Task { @MainActor in
+            let cfg = await self.engine.store.loadConfig()
+            if cfg.voiceMode == .dictate {
+                let polishProvider: (any ModelProvider)? = cfg.dictationStyle == .polish
+                    ? (try? ProviderFactory.make(spec: cfg.provider, allowCloud: cfg.allowCloud))
+                    : nil
+                let action = await self.dictation.handle(text, style: cfg.dictationStyle, provider: polishProvider)
+                switch action {
+                case .type(let chunk):
+                    _ = await InputExecutor.execute(.type(chunk), mode: .drive, snapshot: nil)
+                    self.model.replyText = "Typed: \(chunk)"
+                case .erase(let count):
+                    for _ in 0..<min(count, 4000) {
+                        _ = await InputExecutor.execute(.press("backspace"), mode: .drive, snapshot: nil)
+                    }
+                    self.model.replyText = "Deleted \(count) chars."
+                case .undo:
+                    _ = await InputExecutor.execute(.press("cmd+z"), mode: .drive, snapshot: nil)
+                    self.model.replyText = "Undid last edit."
+                case .insertLastAnswer:
+                    guard !self.lastAgentSummary.isEmpty else {
+                        self.model.replyText = "No previous answer to insert."
+                        return
+                    }
+                    _ = await InputExecutor.execute(.type(self.lastAgentSummary), mode: .drive, snapshot: nil)
+                    self.model.replyText = "Inserted last answer."
+                case .none:
+                    break
+                }
+                return
+            }
+
+            if SpeechAddressFilter.isInsertAnswer(text) {
+                guard !self.lastAgentSummary.isEmpty else {
+                    self.model.replyText = "No previous answer to insert."
+                    return
+                }
+                _ = await InputExecutor.execute(.type(self.lastAgentSummary), mode: .drive, snapshot: nil)
+                self.model.replyText = "Inserted last answer."
+                return
+            }
+
+            if cfg.addressCheck {
+                let check = SpeechAddressFilter.isAddressed(text)
+                if !check.addressed {
+                    self.model.replyText = "Not for Glide: \(text)"
+                    return
+                }
+            }
+
+            let finalNorm = SpeechAddressFilter.normalizedForComparison(text)
+            if let early, !early.isEmpty, early == finalNorm {
+                return
+            }
+            if early != nil {
+                await self.engine.cancel()
+            }
+            self.submit(text)
         }
     }
 

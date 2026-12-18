@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 public struct DaemonRequest: Codable, Sendable {
     public var id: String
@@ -109,10 +110,20 @@ public actor DaemonDispatcher {
     public let engine: EscalationEngine
     private var uiHandler: (any DaemonUIHandler)?
     private var remoteServer: RemoteServer?
+    private let uiKeyLock = OSAllocatedUnfairLock<String?>(initialState: nil)
 
     public init(engine: EscalationEngine, uiHandler: (any DaemonUIHandler)? = nil) {
         self.engine = engine
         self.uiHandler = uiHandler
+    }
+
+    /// Synchronously sets the active `ui.key` required by `approve` RPC calls (nil disables gate for in-process/CLI).
+    public nonisolated func setUIKey(_ key: String?) {
+        uiKeyLock.withLock { $0 = key }
+    }
+
+    public nonisolated func currentUIKey() -> String? {
+        uiKeyLock.withLock { $0 }
     }
 
     public func setRemoteServer(_ server: RemoteServer?) {
@@ -178,6 +189,16 @@ public actor DaemonDispatcher {
             return DaemonResponse(id: req.id, ok: true, result: AnyCodableValue.fromEncodable(res))
 
         case "approve":
+            if let expected = currentUIKey() {
+                let provided = p["uiKey"]?.stringValue
+                guard UIKeyManager.verify(provided, against: expected) else {
+                    return DaemonResponse(
+                        id: req.id,
+                        ok: false,
+                        error: "Only a trusted Glide UI (overlay, Raycast, Remote PWA, or CLI with ui.key) can approve actions."
+                    )
+                }
+            }
             guard let cmd = p["command"]?.stringValue, !cmd.isEmpty else {
                 return DaemonResponse(id: req.id, ok: false, error: "Missing 'command' parameter.")
             }
@@ -313,6 +334,21 @@ public actor DaemonDispatcher {
             try? await engine.store.deleteAppNote(idOrApp: id)
             return DaemonResponse(id: req.id, ok: true)
 
+        case "memory.list":
+            let snap = await engine.store.memory.list()
+            return DaemonResponse(id: req.id, ok: true, result: AnyCodableValue.fromEncodable(snap))
+
+        case "memory.forget":
+            guard let id = p["id"]?.stringValue, !id.isEmpty else {
+                return DaemonResponse(id: req.id, ok: false, error: "Missing 'id'.")
+            }
+            await engine.store.memory.forget(id: id)
+            return DaemonResponse(id: req.id, ok: true)
+
+        case "memory.clear":
+            await engine.store.memory.clear()
+            return DaemonResponse(id: req.id, ok: true)
+
         case "config.get":
             let cfg = await engine.store.loadConfig()
             return DaemonResponse(id: req.id, ok: true, result: AnyCodableValue.fromEncodable(cfg))
@@ -323,6 +359,14 @@ public actor DaemonDispatcher {
             if let prov = p["provider"]?.stringValue { cfg.provider = prov }
             if let cloud = p["allowCloud"]?.boolValue { cfg.allowCloud = cloud }
             if let speak = p["speakReplies"]?.boolValue { cfg.speakReplies = speak }
+            if let vm = p["voiceMode"]?.stringValue.flatMap(VoiceMode.init(rawValue:)) { cfg.voiceMode = vm }
+            if let ds = p["dictationStyle"]?.stringValue.flatMap(DictationStyle.init(rawValue:)) { cfg.dictationStyle = ds }
+            if let ac = p["addressCheck"]?.boolValue { cfg.addressCheck = ac }
+            if let es = p["earlyStart"]?.boolValue { cfg.earlyStart = es }
+            if let mem = p["memoryEnabled"]?.boolValue { cfg.memoryEnabled = mem }
+            if let kokoro = p["kokoroLocalURL"]?.stringValue { cfg.kokoroLocalURL = kokoro.isEmpty ? nil : kokoro }
+            if let voice = p["ttsVoice"]?.stringValue { cfg.ttsVoice = voice.isEmpty ? nil : voice }
+            if let rate = p["ttsRate"]?.doubleValue { cfg.ttsRate = max(0.5, min(2.0, rate)) }
             try? await engine.store.saveConfig(cfg)
             return DaemonResponse(id: req.id, ok: true, result: AnyCodableValue.fromEncodable(cfg))
 

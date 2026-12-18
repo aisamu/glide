@@ -187,9 +187,49 @@ struct GlideCLI {
         case "approve":
             let cmd = filtered.joined(separator: " ")
             guard !cmd.isEmpty else { exit(1) }
+            let cfg = await store.loadConfig()
+            if DaemonClient.isReachable(socketPath: cfg.socketPath) {
+                var rpcParams: [String: AnyCodableValue] = ["command": .string(cmd)]
+                if let uiKey = UIKeyManager.readKey(at: UIKeyManager.keyPath(forSocket: cfg.socketPath)) {
+                    rpcParams["uiKey"] = .string(uiKey)
+                }
+                if let resp = DaemonClient.send(DaemonRequest(method: "approve", params: rpcParams), socketPath: cfg.socketPath) {
+                    if jsonMode { printJSON(resp.result ?? .string(resp.error ?? "error")); if !resp.ok { exit(1) }; return }
+                    print(resp.ok ? (resp.result.flatMap { if case .object(let d) = $0 { return d["message"]?.stringValue } else { return nil } } ?? "Approved.") : (resp.error ?? "Approval denied."))
+                    if !resp.ok { exit(1) }
+                    return
+                }
+            }
             let res = await engine.approveAndExecute(dslLine: cmd)
             if jsonMode { printJSON(res); return }
             print(res.message)
+
+        case "memory":
+            let subCmd = filtered.first ?? "list"
+            switch subCmd {
+            case "list":
+                let snap = await store.memory.list()
+                if jsonMode { printJSON(snap); return }
+                print("Routes (\(snap.routes.count)):")
+                for r in snap.routes {
+                    print("  \(r.id)  [\(r.appName)] \"\(r.request)\" -> \(r.steps.joined(separator: " ; ")) (x\(r.useCount))")
+                }
+                print("Lessons (\(snap.lessons.count)):")
+                for l in snap.lessons {
+                    let fix = l.fix.map { " -> \($0)" } ?? ""
+                    print("  \(l.id)  [\(l.appName)] \(l.commandKind) \(l.errorClass.rawValue) x\(l.count)\(fix)")
+                }
+            case "forget":
+                guard let id = filtered.dropFirst().first else { fputs("Usage: glide memory forget <id>\n", stderr); exit(1) }
+                await store.memory.forget(id: id)
+                print("Removed \(id).")
+            case "clear":
+                await store.memory.clear()
+                print("Cleared route and lesson memory.")
+            default:
+                fputs("Usage: glide memory [list|forget <id>|clear]\n", stderr)
+                exit(1)
+            }
 
         case "ask":
             let (flags, positional) = parseFlags(filtered)
@@ -449,6 +489,7 @@ struct GlideCLI {
           numbers [on|off]          Toggle Vimium-style numbered hint overlay
           tile [app] <layout>       Tile window (left, right, top-left, maximize, center, next-display, ...)
           notes [list|add|remove]   Manage per-app private instructions
+          memory [list|forget|clear] Inspect or clear learned route & lesson memory
           replay                    Print six-clock timing & token telemetry table
           doctor                    Check macOS permissions, daemon, Ollama, STT, and API keys
           stt-setup [model]         Download & compile FluidAudio ANE model (ultra, phonon2, redux, v2, v3, ja, 110m)

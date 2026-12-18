@@ -5,6 +5,7 @@ import Foundation
 /// speaking newline-delimited JSON (NDJSON) between `GlideApp`, `glide` CLI, and `raycast-glide`.
 public final class DaemonServer: @unchecked Sendable {
     public let socketPath: String
+    public var uiKeyPath: String { UIKeyManager.keyPath(forSocket: socketPath) }
     private let dispatcher: DaemonDispatcher
     private var serverFD: Int32 = -1
     private var isRunning = false
@@ -52,6 +53,10 @@ public final class DaemonServer: @unchecked Sendable {
             throw NSError(domain: "GlideIPC", code: Int(err), userInfo: [NSLocalizedDescriptionKey: "listen() failed"])
         }
 
+        let key = UIKeyManager.generateKey()
+        try UIKeyManager.writeKey(key, to: uiKeyPath)
+        dispatcher.setUIKey(key)
+
         serverFD = fd
         isRunning = true
 
@@ -67,6 +72,8 @@ public final class DaemonServer: @unchecked Sendable {
             serverFD = -1
         }
         unlink(socketPath)
+        dispatcher.setUIKey(nil)
+        UIKeyManager.removeKey(at: uiKeyPath)
     }
 
     private func acceptLoop() {
@@ -76,6 +83,8 @@ public final class DaemonServer: @unchecked Sendable {
                 if !isRunning { break }
                 continue
             }
+            var noSigPipe: Int32 = 1
+            setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
             DispatchQueue.global(qos: .userInteractive).async { [dispatcher] in
                 Self.handleClient(fd: clientFD, dispatcher: dispatcher)
             }
@@ -137,10 +146,15 @@ public final class DaemonServer: @unchecked Sendable {
 
 /// Fast synchronous Unix-socket client for CLI & health probes.
 public enum DaemonClient {
-    public static func send(_ request: DaemonRequest, socketPath: String = GlideConfig.defaultSocketPath()) -> DaemonResponse? {
+    public static func send(_ request: DaemonRequest, socketPath: String = GlideConfig.defaultSocketPath(), timeoutSeconds: Int = 15) -> DaemonResponse? {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
+        var noSigPipe: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        var tv = timeval(tv_sec: max(1, timeoutSeconds), tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)

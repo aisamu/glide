@@ -31,6 +31,7 @@ struct FloatingPillView: View {
     var onDeny: () -> Void
 
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @State private var allowEnabled = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -110,10 +111,16 @@ struct FloatingPillView: View {
                             .buttonStyle(.borderedProminent)
                             .tint(Color(red: 0.91, green: 0.64, blue: 0.29))
                             .controlSize(.small)
+                            .disabled(!allowEnabled)
                         Button("Cancel", action: onDeny)
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                     }
+                }
+                .task(id: pending) {
+                    allowEnabled = false
+                    try? await Task.sleep(for: .milliseconds(500))
+                    allowEnabled = true
                 }
                 .padding(10)
                 .background(Color.black.opacity(0.88), in: RoundedRectangle(cornerRadius: 12))

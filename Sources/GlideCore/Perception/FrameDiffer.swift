@@ -143,8 +143,9 @@ public enum FrameDiffer {
         threshold: Int = 5
     ) -> Bool {
         guard beforeTiles.count == cols * rows, afterTiles.count == cols * rows else { return false }
-        let c = max(0, min(cols - 1, Int(normalizedX * Double(cols))))
-        let r = max(0, min(rows - 1, Int(normalizedY * Double(rows))))
+        guard normalizedX.isFinite, normalizedY.isFinite else { return false }
+        let c = max(0, min(cols - 1, Int(max(0.0, min(1.0, normalizedX)) * Double(cols))))
+        let r = max(0, min(rows - 1, Int(max(0.0, min(1.0, normalizedY)) * Double(rows))))
         let idx = r * cols + c
         return (beforeTiles[idx] ^ afterTiles[idx]).nonzeroBitCount >= threshold
     }

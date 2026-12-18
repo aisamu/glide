@@ -117,6 +117,37 @@ public actor FluidAudioSTT {
         touch()
     }
 
+    /// Minimum RMS amplitude to run ASR; prevents Parakeet from hallucinating phrases on pure silence.
+    public static let silenceRMSThreshold: Float = 0.002
+
+    public static func rms(of samples: [Float]) -> Float {
+        guard !samples.isEmpty else { return 0 }
+        var sum: Float = 0
+        for s in samples where s.isFinite { sum += s * s }
+        return sqrt(sum / Float(samples.count))
+    }
+
+    private static func fileIsSilent(_ url: URL) -> Bool {
+        guard let file = try? AVAudioFile(forReading: url), file.length > 0 else { return false }
+        let frames = AVAudioFrameCount(min(file.length, 16_000 * 30))
+        guard let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: file.fileFormat.sampleRate, channels: 1, interleaved: false),
+              let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames),
+              let ch = buf.floatChannelData?[0] else { return false }
+        do {
+            try file.read(into: buf, frameCount: frames)
+        } catch {
+            return false
+        }
+        let n = Int(buf.frameLength)
+        guard n > 0 else { return true }
+        var sum: Float = 0
+        for i in 0..<n {
+            let s = ch[i]
+            if s.isFinite { sum += s * s }
+        }
+        return sqrt(sum / Float(n)) < silenceRMSThreshold
+    }
+
     /// Transcribes 16 kHz mono Float32 PCM samples on the Apple Neural Engine.
     /// Pass `reuse` (a `BatchWindowReuseContext`) for growing recordings so earlier windows are not re-decoded.
     public func transcribe(
@@ -125,6 +156,9 @@ public actor FluidAudioSTT {
         extraVocab: [String] = [],
         reuse: BatchWindowReuseContext? = nil
     ) async throws -> STTResult {
+        if samples16k.isEmpty || Self.rms(of: samples16k) < Self.silenceRMSThreshold {
+            return STTResult(text: "", engine: "fluidaudio-ane", model: model.rawValue, latencyMs: 0)
+        }
         try await ensureLoaded(model: model, extraVocab: extraVocab)
         guard let mgr = manager else {
             throw NSError(domain: "GlideSTT", code: 1, userInfo: [NSLocalizedDescriptionKey: "FluidAudio model not loaded."])
@@ -145,6 +179,9 @@ public actor FluidAudioSTT {
 
     /// Transcribes an audio file URL (WAV/M4A/MP3/FLAC) directly via FluidAudio's resampler.
     public func transcribeFile(url: URL, model: FluidSTTModel = .ultra) async throws -> STTResult {
+        if Self.fileIsSilent(url) {
+            return STTResult(text: "", engine: "fluidaudio-ane", model: model.rawValue, latencyMs: 0)
+        }
         try await ensureLoaded(model: model)
         guard let mgr = manager else {
             throw NSError(domain: "GlideSTT", code: 1, userInfo: [NSLocalizedDescriptionKey: "FluidAudio model not loaded."])
@@ -195,7 +232,7 @@ public actor FluidAudioSTT {
             .filter { $0.activationPolicy == .regular }
             .compactMap { $0.localizedName }
         let runningNames = Array(allNames.prefix(20))
-        let builtins = ["Glide", "Raycast", "Ghostty", "Figma", "Linear", "Cursor", "Antigravity", "Confetti", "Allow once"]
+        let builtins = ["Glide", "Raycast", "Ghostty", "Figma", "Linear", "Cursor", "Antigravity", "Confetti", "Allow once", "Undo", "Redo"]
         var seen = Set<String>()
         var terms: [CustomVocabularyTerm] = []
         for raw in (builtins + runningNames + extra) {
@@ -213,8 +250,11 @@ public actor FluidAudioSTT {
 public enum LoopbackHTTPSTT {
     public static func transcribe(samples16k: [Float], baseURL: String, language: String? = nil) async throws -> STTResult {
         guard let parsed = URL(string: baseURL),
-              let host = parsed.host?.lowercased(),
-              ["127.0.0.1", "localhost", "::1"].contains(host) else {
+              let rawHost = parsed.host?.lowercased() else {
+            throw NSError(domain: "GlideSTT", code: 2, userInfo: [NSLocalizedDescriptionKey: "Refused non-loopback local STT URL: \(baseURL)"])
+        }
+        let host = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        guard ["127.0.0.1", "localhost", "::1"].contains(host) else {
             throw NSError(domain: "GlideSTT", code: 2, userInfo: [NSLocalizedDescriptionKey: "Refused non-loopback local STT URL: \(baseURL)"])
         }
         let endpoint = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/v1/audio/transcriptions"

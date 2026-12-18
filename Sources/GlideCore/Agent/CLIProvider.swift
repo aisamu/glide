@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationModels)
+import FoundationModels
+#endif
 
 /// Coding-agent CLI subscription provider (Claude Code CLI / Codex CLI, inspired by Altitude).
 /// Runs with CLI tools and MCP servers disabled so it acts strictly as a text model and never touches files.
@@ -45,18 +48,39 @@ public struct CLIProvider: ModelProvider {
 }
 
 /// Conditional Apple Intelligence (`FoundationModels`) provider for macOS 26+.
-/// Compiles cleanly on macOS 14/15 and returns an explicit unavailable error when run on older OS versions.
+/// Compiles cleanly on macOS 14/15 and checks live model availability on macOS 26+.
 public struct AppleIntelligenceProvider: ModelProvider {
     public let isCloud = false
     public var identifier: String { "apple:foundation" }
 
     public init() {}
 
+    /// True only when compiled with the macOS 26+ SDK, running on macOS 26+, and Apple Intelligence is ready.
+    public static var isAvailable: Bool {
+        #if canImport(FoundationModels)
+        if #available(macOS 26, *) {
+            return SystemLanguageModel.default.isAvailable
+        }
+        #endif
+        return false
+    }
+
     public func complete(_ request: ModelRequest) async throws -> ModelResponse {
         #if canImport(FoundationModels)
         if #available(macOS 26, *) {
-            // Dynamic import hook when built with macOS 26 SDK.
-            throw ProviderError.unavailable("Enable Apple Intelligence in System Settings and build with the macOS 26 SDK.")
+            guard SystemLanguageModel.default.isAvailable else {
+                throw ProviderError.unavailable("Apple Intelligence is unavailable on this Mac. Enable it in System Settings or switch provider (e.g. ollama:*).")
+            }
+            let start = CFAbsoluteTimeGetCurrent()
+            let session = LanguageModelSession(instructions: request.systemPrompt)
+            let response = try await session.respond(to: request.userPrompt)
+            let text = response.content.trimmingCharacters(in: .whitespacesAndNewlines)
+            return ModelResponse(
+                text: text,
+                inputTokens: max(0, (request.systemPrompt.count + request.userPrompt.count) / 4),
+                outputTokens: max(0, text.count / 4),
+                inferMs: (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+            )
         }
         #endif
         throw ProviderError.unavailable("Apple Intelligence requires macOS 26 or later. Switch provider to ollama:*, claude-cli:haiku, or a cloud key.")

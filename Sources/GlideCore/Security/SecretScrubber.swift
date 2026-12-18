@@ -1,29 +1,246 @@
 import Foundation
 
 public enum SecretScrubber {
-    private static let patterns: [String] = [
-        #"sk-[A-Za-z0-9_\-]{16,}"#,
-        #"sk-ant-[A-Za-z0-9_\-]{16,}"#,
-        #"sk-or-v1-[A-Za-z0-9_\-]{16,}"#,
-        #"AIza[0-9A-Za-z_\-]{20,}"#,
-        #"gsk_[A-Za-z0-9]{20,}"#,
-        #"Bearer\s+[A-Za-z0-9_\-\.]{12,}"#,
-        #"([?&](?:key|api_key|token|secret)=)[^&\s]+"#,
+    public static let marker = "[REDACTED]"
+    private static let maxScanLength = 64 * 1024
+
+    private struct Rule: @unchecked Sendable {
+        let regex: NSRegularExpression
+        let template: String
+
+        init?(_ pattern: String, template: String = SecretScrubber.marker, options: NSRegularExpression.Options = []) {
+            guard let re = try? NSRegularExpression(pattern: pattern, options: options) else { return nil }
+            self.regex = re
+            self.template = template
+        }
+    }
+
+    private static let authSchemes = #"(?:Token|ApiKey|API-Key|OAuth|Digest|Negotiate|Hawk|Mutual|HOBA|MAC|HMAC|AWS4-HMAC-SHA256|SCRAM-SHA-[0-9]+)"#
+
+    private static let rules: [Rule] = [
+        // PEM and PGP private key blocks (terminated or unterminated).
+        Rule(#"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----|$)"#),
+        // Authorization headers: Bearer / Basic / known auth schemes.
+        Rule(#"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}"#, template: "$1 \(marker)", options: .caseInsensitive),
+        Rule(#"(authorization"?\s*[:=]\s*"?\#(authSchemes)\s+)[^\s"',;&}]{6,}"#, template: "$1\(marker)", options: .caseInsensitive),
+        // Query parameters & signed URLs.
+        Rule(#"([?&;#](?:key|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|token|secret|client[_-]?secret|password|passwd|pwd|sig|signature|x-amz-signature|x-amz-security-token|x-amz-credential|x-goog-signature|x-goog-credential)=)[^&\s"'<>#]+"#, template: "$1\(marker)", options: .caseInsensitive),
+        // Labeled key/value pairs (JSON, headers, prose).
+        Rule(#"(\b(?:x-goog-api-key|x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|secret[_-]?key|aws[_-]?secret[_-]?access[_-]?key|private[_-]?key|auth[_-]?token|password|passwd|passphrase)"?\s*[:=]\s*"?)(?!Bearer\b|Basic\b|\[REDACTED\])[^\s"',;&}]{4,}"#, template: "$1\(marker)", options: .caseInsensitive),
+        // OpenAI, Anthropic, OpenRouter, DeepSeek.
+        Rule(#"\bsk-(?:ant-|proj-|or-v1-|or-|svcacct-|admin-)?[A-Za-z0-9_\-]{12,}"#),
+        // Stripe keys & webhook secrets, ElevenLabs.
+        Rule(#"\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{10,}"#),
+        Rule(#"\b(?:whsec|xi)_[A-Za-z0-9]{20,}"#),
+        // GitHub tokens.
+        Rule(#"\bgh[pousr]_[A-Za-z0-9]{24,}|\bgithub_pat_[A-Za-z0-9_]{20,}"#),
+        // GitLab, npm, HuggingFace, Groq, xAI, Together, Vercel.
+        Rule(#"\bglpat-[A-Za-z0-9_\-]{20,}|\bnpm_[A-Za-z0-9]{30,}\b|\bhf_[A-Za-z0-9]{24,}|\bgsk_[A-Za-z0-9]{20,}|\bxai-[A-Za-z0-9]{20,}|\btgp_v1_[A-Za-z0-9_\-]{20,}"#),
+        // AWS access key IDs.
+        Rule(#"\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b"#),
+        // Slack tokens & webhooks.
+        Rule(#"\bxox[a-z]-[A-Za-z0-9\-]{8,}|\bxapp-[A-Za-z0-9\-]{8,}"#),
+        Rule(#"\bhooks\.slack\.com/(?:services|workflows)/[A-Za-z0-9/_\-]+"#, template: "hooks.slack.com/\(marker)"),
+        // Google API / OAuth tokens.
+        Rule(#"\bAIza[0-9A-Za-z_\-]{20,}|\bya29\.[0-9A-Za-z_\-]{20,}|\bGOCSPX-[A-Za-z0-9_\-]{20,}"#),
+        // Shopify, DigitalOcean, Telegram bot tokens.
+        Rule(#"\bshp(?:at|ss|ca|pa)_[a-fA-F0-9]{32}\b|\bdo[por]_v1_[a-f0-9]{64}\b"#),
+        Rule(#"\b\d{8,10}:AA[A-Za-z0-9_\-]{33}\b"#),
+        // JWTs.
+        Rule(#"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,}"#),
+        // .env-style assignments (UPPER_CASE_SECRET=value). Anchored at identifier start with bounded length to avoid backtracking.
+        Rule(#"((?<![A-Z0-9_])(?:[A-Z0-9]{1,30}_){0,6}(?:SECRET|TOKEN|PASSWORD|PASSWD|PASSPHRASE|APIKEY|API_KEY|PRIVATE_KEY|ACCESS_KEY|CREDENTIALS?)(?:_[A-Z0-9]{1,30}){0,4}["']?\s*[:=]\s*["']?)(?!\[REDACTED\])[^\s"']{4,}"#, template: "$1\(marker)"),
+        // CLI flags (--password x, --token=x).
+        Rule(#"((?<![\w\-])--?(?:password|passwd|pwd|pass|token|secret|api[_-]?key|access[_-]?token|auth[_-]?token)(?:=|\s+))(?!\[REDACTED\])[^\s'"]+"#, template: "$1\(marker)", options: .caseInsensitive),
+    ].compactMap { $0 }
+
+    private static let nonWhitespaceRegex = try? NSRegularExpression(pattern: #"\S+"#)
+    private static let cardRegex = try? NSRegularExpression(pattern: #"(?<![\d\-])\d(?:[ \-]?\d){12,18}(?![\d\-])"#)
+    private static let cardBrandRegex = try? NSRegularExpression(pattern: #"^(?:4|5[1-5]|2[2-7]|3[47]|35|30[0-5]|36|38|6(?:011|5|4[4-9]))"#)
+    private static let cardGroupedRegex = try? NSRegularExpression(pattern: #"^(?:\d{4}(?:[ \-]\d{4})*(?:[ \-]\d{1,4})?|\d{4}[ \-]\d{6}[ \-]\d{4,5})$"#)
+
+    private static let ibanRegex = try? NSRegularExpression(pattern: #"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,4})?\b"#)
+    private static let ibanLengths: [String: Int] = [
+        "AD": 24, "AE": 23, "AL": 28, "AT": 20, "BE": 16, "BG": 22, "CH": 21, "CY": 28,
+        "CZ": 24, "DE": 22, "DK": 18, "EE": 20, "ES": 24, "FI": 18, "FR": 27, "GB": 22,
+        "GR": 27, "HR": 21, "HU": 28, "IE": 22, "IL": 23, "IS": 26, "IT": 27, "LI": 21,
+        "LT": 20, "LU": 20, "LV": 21, "MC": 27, "MT": 31, "NL": 18, "NO": 15, "PL": 28,
+        "PT": 25, "RO": 24, "RS": 22, "SA": 24, "SE": 24, "SI": 19, "SK": 24, "SM": 27,
+        "TR": 26, "UA": 29,
     ]
 
     public static func scrub(_ input: String, extraSecrets: [String] = []) -> String {
-        var out = input
-        for secret in extraSecrets where secret.count >= 8 {
-            out = out.replacingOccurrences(of: secret, with: "[REDACTED]")
+        let head: String
+        let tail: String
+        if input.count > maxScanLength {
+            let idx = input.index(input.startIndex, offsetBy: maxScanLength)
+            head = String(input[..<idx])
+            tail = String(input[idx...])
+        } else {
+            head = input
+            tail = ""
         }
-        for pattern in patterns {
-            if pattern.contains("([?&]") {
-                out = out.replacingOccurrences(of: pattern, with: "$1[REDACTED]", options: .regularExpression)
-            } else if pattern.hasPrefix("Bearer") {
-                out = out.replacingOccurrences(of: pattern, with: "Bearer [REDACTED]", options: .regularExpression)
-            } else {
-                out = out.replacingOccurrences(of: pattern, with: "[REDACTED]", options: .regularExpression)
+
+        var out = head
+        for secret in extraSecrets where secret.count >= 6 {
+            out = out.replacingOccurrences(of: secret, with: marker)
+        }
+        out = scrubURLCredentials(out)
+        for rule in rules {
+            let range = NSRange(out.startIndex..<out.endIndex, in: out)
+            out = rule.regex.stringByReplacingMatches(in: out, options: [], range: range, withTemplate: rule.template)
+        }
+        out = scrubCards(out)
+        out = scrubIBANs(out)
+        return out + tail
+    }
+
+    /// Returns true if `input` contains any secret pattern that `scrub` would mask.
+    public static func containsSecret(_ input: String) -> Bool {
+        scrub(input) != input
+    }
+
+    /// Masks `scheme://user:pass@host` while preserving paths like `https://medium.com/@user`.
+    private static func scrubURLCredentials(_ text: String) -> String {
+        guard text.contains("://"), text.contains("@") else { return text }
+        guard let tokenRe = nonWhitespaceRegex else { return text }
+        let ns = text as NSString
+        let matches = tokenRe.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return text }
+        var result = ""
+        var cursor = 0
+        for m in matches {
+            if m.range.location > cursor {
+                result += ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor))
             }
+            let tok = ns.substring(with: m.range)
+            if let schemeRange = tok.range(of: "://"),
+               let atIdx = tok.lastIndex(of: "@"),
+               atIdx > schemeRange.upperBound {
+                let auth = String(tok[schemeRange.upperBound..<atIdx])
+                if let slashIdx = auth.firstIndex(of: "/") {
+                    if auth[..<slashIdx].contains(":") {
+                        result += String(tok[..<schemeRange.upperBound]) + marker + String(tok[atIdx...])
+                    } else {
+                        result += tok
+                    }
+                } else {
+                    result += String(tok[..<schemeRange.upperBound]) + marker + String(tok[atIdx...])
+                }
+            } else {
+                result += tok
+            }
+            cursor = m.range.location + m.range.length
+        }
+        if cursor < ns.length {
+            result += ns.substring(from: cursor)
+        }
+        return result
+    }
+
+    private static func scrubCards(_ text: String) -> String {
+        guard let cardRegex, let cardBrandRegex, let cardGroupedRegex else { return text }
+        return replaceMatches(in: text, regex: cardRegex) { candidate in
+            let digits = candidate.filter(\.isNumber)
+            guard (13...19).contains(digits.count) else { return candidate }
+            if Set(digits).count <= 1 { return candidate }
+            let dRange = NSRange(digits.startIndex..<digits.endIndex, in: digits)
+            guard cardBrandRegex.firstMatch(in: digits, range: dRange) != nil else { return candidate }
+            let seps = Set(candidate.filter { $0 == " " || $0 == "-" })
+            if seps.count > 1 { return candidate }
+            if seps.count == 1 {
+                let cRange = NSRange(candidate.startIndex..<candidate.endIndex, in: candidate)
+                guard cardGroupedRegex.firstMatch(in: candidate, range: cRange) != nil else { return candidate }
+            }
+            return isValidLuhn(digits) ? marker : candidate
+        }
+    }
+
+    public static func isValidLuhn(_ digits: String) -> Bool {
+        var sum = 0
+        var alt = false
+        for ch in digits.reversed() {
+            guard var n = ch.wholeNumberValue else { return false }
+            if alt {
+                n *= 2
+                if n > 9 { n -= 9 }
+            }
+            sum += n
+            alt.toggle()
+        }
+        return sum % 10 == 0
+    }
+
+    private static func scrubIBANs(_ text: String) -> String {
+        guard let ibanRegex else { return text }
+        return replaceMatches(in: text, regex: ibanRegex) { candidate in
+            let compact = candidate.filter { $0 != " " }
+            let country = String(compact.prefix(2))
+            let expected = ibanLengths[country]
+            if let expected {
+                guard compact.count >= expected else { return candidate }
+            } else {
+                guard (15...34).contains(compact.count) else { return candidate }
+            }
+            let checkStr: String
+            if let expected, compact.count > expected {
+                checkStr = String(compact.prefix(expected))
+            } else {
+                checkStr = compact
+            }
+            guard isValidIBAN(checkStr) else { return candidate }
+            if let expected, compact.count > expected {
+                var seen = 0
+                var splitIdx = candidate.endIndex
+                for idx in candidate.indices {
+                    if candidate[idx] != " " {
+                        seen += 1
+                        if seen == expected {
+                            splitIdx = candidate.index(after: idx)
+                            break
+                        }
+                    }
+                }
+                return marker + String(candidate[splitIdx...])
+            }
+            return marker
+        }
+    }
+
+    public static func isValidIBAN(_ compact: String) -> Bool {
+        guard compact.count >= 15 else { return false }
+        let rearranged = String(compact.dropFirst(4)) + String(compact.prefix(4))
+        var rem = 0
+        for scalar in rearranged.unicodeScalars {
+            let v = scalar.value
+            if v >= 48 && v <= 57 { // 0-9
+                rem = (rem * 10 + Int(v - 48)) % 97
+            } else if v >= 65 && v <= 90 { // A-Z -> 10..35
+                let num = Int(v - 55)
+                rem = (rem * 100 + num) % 97
+            } else {
+                return false
+            }
+        }
+        return rem == 1
+    }
+
+    private static func replaceMatches(in text: String, regex: NSRegularExpression, transform: (String) -> String) -> String {
+        let ns = text as NSString
+        let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return text }
+        var out = ""
+        var cursor = 0
+        for m in matches {
+            if m.range.location > cursor {
+                out += ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor))
+            }
+            let sub = ns.substring(with: m.range)
+            out += transform(sub)
+            cursor = m.range.location + m.range.length
+        }
+        if cursor < ns.length {
+            out += ns.substring(from: cursor)
         }
         return out
     }

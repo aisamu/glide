@@ -49,6 +49,7 @@ private final class SpeechRequestBox: @unchecked Sendable {
 @MainActor
 public final class VoiceEngine: NSObject {
     public var onPartialTranscript: ((String) -> Void)?
+    public var onEarlyTranscript: ((String) -> Void)?
     public var onFinalTranscript: ((String) -> Void)?
     public var onStateChange: ((Bool) -> Void)?
     public var onAudioLevel: ((Float) -> Void)?
@@ -60,11 +61,15 @@ public final class VoiceEngine: NSObject {
     private var recognitionTask: SFSpeechRecognitionTask?
     private var silenceTimer: Timer?
     private var predecodeTimer: Timer?
+    private var earlyStartTimer: Timer?
     private var reuseContext: BatchWindowReuseContext?
     private var lastPredecodedCount = 0
     private var latestPartial = ""
     private var heardSpeech = false
+    private var earlyStartFired = false
     private var pushToTalkMode = false
+    private var activeVoiceMode: VoiceMode = .agent
+    private var earlyStartEnabled = true
     private var activeEngine = "fluidaudio"
     private var activeModel: FluidSTTModel = .ultra
     private var activeLanguage = Locale.current.identifier
@@ -79,6 +84,8 @@ public final class VoiceEngine: NSObject {
     }
 
     public func start(config: GlideConfig, pushToTalk: Bool = false) throws {
+        self.activeVoiceMode = config.voiceMode
+        self.earlyStartEnabled = config.earlyStart
         try start(
             engine: config.sttEngine,
             model: FluidSTTModel(rawValue: config.sttModel) ?? .ultra,
@@ -103,6 +110,7 @@ public final class VoiceEngine: NSObject {
         self.pushToTalkMode = pushToTalk
         self.latestPartial = ""
         self.heardSpeech = false
+        self.earlyStartFired = false
         self.lastPredecodedCount = 0
         self.reuseContext = (activeEngine == "fluidaudio") ? BatchWindowReuseContext(maximumEntries: 8) : nil
         collector.clear()
@@ -145,6 +153,7 @@ public final class VoiceEngine: NSObject {
                             self.heardSpeech = true
                             self.onPartialTranscript?(text)
                             self.scheduleEndOfSpeech(for: text)
+                            self.scheduleEarlyStart(for: text)
                         }
                     }
                 }
@@ -217,6 +226,8 @@ public final class VoiceEngine: NSObject {
         silenceTimer = nil
         predecodeTimer?.invalidate()
         predecodeTimer = nil
+        earlyStartTimer?.invalidate()
+        earlyStartTimer = nil
         if audioEngine.isRunning {
             audioEngine.stop()
         }
@@ -291,7 +302,9 @@ public final class VoiceEngine: NSObject {
         let hasTerminalPunct = trimmed.hasSuffix(".") || trimmed.hasSuffix("!") || trimmed.hasSuffix("?")
         let isShortComplete = hasTerminalPunct || (words.count >= 1 && words.count <= 3 && !isTrailing && !trimmed.isEmpty)
         let delay: TimeInterval
-        if isTrailing {
+        if activeVoiceMode == .dictate {
+            delay = isTrailing ? 1.75 : 0.70
+        } else if isTrailing {
             delay = 1.75
         } else if isShortComplete {
             delay = 0.42
@@ -303,32 +316,130 @@ public final class VoiceEngine: NSObject {
         }
     }
 
+    private func scheduleEarlyStart(for text: String) {
+        earlyStartTimer?.invalidate()
+        earlyStartTimer = nil
+        guard activeVoiceMode == .agent, earlyStartEnabled, !pushToTalkMode, !earlyStartFired else { return }
+        guard SpeechAddressFilter.looksCompleteForEarlyStart(text) else { return }
+        earlyStartTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.isListening, !self.earlyStartFired else { return }
+                self.earlyStartFired = true
+                self.onEarlyTranscript?(text)
+            }
+        }
+    }
+
     private func commitFinal() {
         guard isListening else { return }
         stop(commit: true)
     }
 }
 
-/// Zero-download macOS TTS using AVSpeechSynthesizer (newest wins, instant barge-in stop).
+/// Local TTS supporting optional loopback Kokoro (OpenAI-compatible `/v1/audio/speech`)
+/// with automatic fallback to zero-download macOS `AVSpeechSynthesizer` (newest wins, instant barge-in stop).
 @MainActor
 public final class SpeechSpeaker {
     private let synth = AVSpeechSynthesizer()
+    private var audioPlayer: AVAudioPlayer?
+    private var remoteTask: Task<Void, Never>?
+
     public init() {}
 
-    public func speak(_ text: String, rate: Float = AVSpeechUtteranceDefaultSpeechRate) {
+    /// Validates that a local TTS URL is strictly loopback (`127.0.0.1`, `localhost`, `::1`) and returns the speech endpoint.
+    public static func resolvedLoopbackTTSURL(_ raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, var comps = URLComponents(string: trimmed) else { return nil }
+        guard let scheme = comps.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return nil }
+        guard let rawHost = comps.host?.lowercased() else { return nil }
+        let host = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        guard host == "127.0.0.1" || host == "localhost" || host == "::1" else { return nil }
+        if !comps.path.hasSuffix("/audio/speech") {
+            let base = comps.path.hasSuffix("/") ? String(comps.path.dropLast()) : comps.path
+            comps.path = base.isEmpty ? "/v1/audio/speech" : (base.hasSuffix("/v1") ? "\(base)/audio/speech" : "\(base)/v1/audio/speech")
+        }
+        return comps.url
+    }
+
+    public func speak(
+        _ text: String,
+        rate: Float = AVSpeechUtteranceDefaultSpeechRate,
+        kokoroURL: String? = nil,
+        voice: String? = nil,
+        speed: Double = 1.0
+    ) {
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
+        stop()
+
+        if let rawURL = kokoroURL, let endpoint = Self.resolvedLoopbackTTSURL(rawURL) {
+            let clampedSpeed = max(0.5, min(2.0, speed))
+            let chosenVoice = (voice?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "af_heart"
+            remoteTask = Task { [weak self] in
+                if let audioData = await Self.fetchKokoroAudio(text: clean, endpoint: endpoint, voice: chosenVoice, speed: clampedSpeed),
+                   !Task.isCancelled {
+                    await MainActor.run {
+                        guard let self else { return }
+                        if let player = try? AVAudioPlayer(data: audioData) {
+                            self.audioPlayer = player
+                            player.prepareToPlay()
+                            player.play()
+                            return
+                        }
+                        self.speakSystem(clean, rate: rate)
+                    }
+                } else if !Task.isCancelled {
+                    await MainActor.run {
+                        self?.speakSystem(clean, rate: rate)
+                    }
+                }
+            }
+            return
+        }
+
+        speakSystem(clean, rate: rate)
+    }
+
+    public func stop() {
+        remoteTask?.cancel()
+        remoteTask = nil
+        if let player = audioPlayer, player.isPlaying {
+            player.stop()
+        }
+        audioPlayer = nil
         if synth.isSpeaking {
             synth.stopSpeaking(at: .immediate)
         }
+    }
+
+    private func speakSystem(_ clean: String, rate: Float) {
         let utterance = AVSpeechUtterance(string: clean)
         utterance.rate = rate
         synth.speak(utterance)
     }
 
-    public func stop() {
-        if synth.isSpeaking {
-            synth.stopSpeaking(at: .immediate)
+    private static func fetchKokoroAudio(text: String, endpoint: URL, voice: String, speed: Double) async -> Data? {
+        let payload: [String: Any] = [
+            "model": "kokoro",
+            "input": text,
+            "voice": voice,
+            "response_format": "wav",
+            "speed": speed,
+        ]
+        guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.connectionProxyDictionary = [:]
+        let session = URLSession(configuration: cfg)
+        var req = URLRequest(url: endpoint, timeoutInterval: 8)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = body
+        guard let (data, resp) = try? await session.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              data.count > 44 else {
+            return nil
         }
+        return data
     }
 }

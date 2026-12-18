@@ -5,6 +5,7 @@ import Foundation
 /// Never writes screen contents, screenshots, or conversation history to disk.
 public actor StateStore {
     public let baseDirectory: URL
+    public let memory: MemoryStore
     private let configURL: URL
     private let workflowsURL: URL
     private let notesURL: URL
@@ -31,6 +32,7 @@ public actor StateStore {
             return appSupport.appendingPathComponent("Glide", isDirectory: true)
         }()
         self.baseDirectory = dir
+        self.memory = MemoryStore(baseDirectory: dir)
         self.configURL = dir.appendingPathComponent("config.json")
         self.workflowsURL = dir.appendingPathComponent("workflows.json")
         self.notesURL = dir.appendingPathComponent("app-notes.json")

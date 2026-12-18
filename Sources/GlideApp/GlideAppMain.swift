@@ -103,6 +103,22 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate {
         modeItem.submenu = modeMenu
         menu.addItem(modeItem)
 
+        let voiceMenu = NSMenu()
+        for vm in VoiceMode.allCases {
+            let mi = NSMenuItem(title: "Mode: \(vm.displayName)", action: #selector(selectVoiceMode(_:)), keyEquivalent: "")
+            mi.representedObject = vm.rawValue
+            voiceMenu.addItem(mi)
+        }
+        voiceMenu.addItem(.separator())
+        for ds in DictationStyle.allCases {
+            let mi = NSMenuItem(title: "Dictation: \(ds.displayName)", action: #selector(selectDictationStyle(_:)), keyEquivalent: "")
+            mi.representedObject = ds.rawValue
+            voiceMenu.addItem(mi)
+        }
+        let voiceItem = NSMenuItem(title: "Voice & Dictation", action: nil, keyEquivalent: "")
+        voiceItem.submenu = voiceMenu
+        menu.addItem(voiceItem)
+
         let remoteMenu = NSMenu()
         let toggleRemote = NSMenuItem(title: "Enable Remote Server (127.0.0.1)", action: #selector(toggleRemoteServer), keyEquivalent: "")
         self.remoteToggleItem = toggleRemote
@@ -152,6 +168,26 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate {
             var cfg = await store.loadConfig()
             cfg.delegationMode = mode
             try? await store.saveConfig(cfg)
+        }
+    }
+
+    @objc private func selectVoiceMode(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let vm = VoiceMode(rawValue: raw) else { return }
+        Task {
+            var cfg = await store.loadConfig()
+            cfg.voiceMode = vm
+            try? await store.saveConfig(cfg)
+            await MainActor.run { self.overlay.model.replyText = "Voice mode: \(vm.displayName)" }
+        }
+    }
+
+    @objc private func selectDictationStyle(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let ds = DictationStyle(rawValue: raw) else { return }
+        Task {
+            var cfg = await store.loadConfig()
+            cfg.dictationStyle = ds
+            try? await store.saveConfig(cfg)
+            await MainActor.run { self.overlay.model.replyText = "Dictation style: \(ds.displayName)" }
         }
     }
 

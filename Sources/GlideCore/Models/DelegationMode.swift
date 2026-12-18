@@ -51,7 +51,19 @@ public enum EscalationTier: Int, Codable, Sendable, Comparable {
     case visionOCR = 3
     case textPlanner = 4
     case roiVision = 5
-    case liveMultimodal = 6
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        let raw = try c.decode(Int.self)
+        // Map legacy serialized tier 6 (unimplemented liveMultimodal) to roiVision for backward compatibility.
+        if let tier = EscalationTier(rawValue: raw) {
+            self = tier
+        } else if raw >= 6 {
+            self = .roiVision
+        } else {
+            self = .localGrammar
+        }
+    }
 
     public static func < (lhs: EscalationTier, rhs: EscalationTier) -> Bool {
         lhs.rawValue < rhs.rawValue
@@ -65,7 +77,6 @@ public enum EscalationTier: Int, Codable, Sendable, Comparable {
         case .visionOCR: return "T3 Vision OCR"
         case .textPlanner: return "T4 Text DSL"
         case .roiVision: return "T5 ROI Vision"
-        case .liveMultimodal: return "T6 Live"
         }
     }
 }

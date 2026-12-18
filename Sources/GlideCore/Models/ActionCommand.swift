@@ -57,13 +57,13 @@ public enum ActionCommand: Codable, Sendable, Equatable {
             return clicks == 2 ? "doubleclick #\(i)" : "click #\(i)"
         case .clickPoint(let x, let y, let clicks, let btn):
             let verb = btn == "right" ? "rightclick" : (clicks == 2 ? "doubleclick" : "click")
-            return "\(verb) \(Int(x.rounded())) \(Int(y.rounded()))"
+            return "\(verb) \(Self.safeCoord(x)) \(Self.safeCoord(y))"
         case .clickLabel(let label):
             return "click \"\(label)\""
         case .move(let x, let y):
-            return "move \(Int(x.rounded())) \(Int(y.rounded()))"
+            return "move \(Self.safeCoord(x)) \(Self.safeCoord(y))"
         case .drag(let x1, let y1, let x2, let y2):
-            return "drag \(Int(x1.rounded())) \(Int(y1.rounded())) \(Int(x2.rounded())) \(Int(y2.rounded()))"
+            return "drag \(Self.safeCoord(x1)) \(Self.safeCoord(y1)) \(Self.safeCoord(x2)) \(Self.safeCoord(y2))"
         case .type(let text):
             return "type \"\(text.replacingOccurrences(of: "\"", with: "\\\""))\""
         case .press(let chord):
@@ -129,14 +129,14 @@ public enum ActionCommand: Codable, Sendable, Equatable {
         case "rightclick", "right-click":
             return parseClick(rest, clicks: 1, button: "right")
         case "move", "hover":
-            if rest.count >= 2, let x = Double(rest[0]), let y = Double(rest[1]) {
+            if rest.count >= 2, let x = parseFiniteCoord(rest[0]), let y = parseFiniteCoord(rest[1]) {
                 return .move(x: x, y: y)
             }
             return nil
         case "drag":
             if rest.count >= 4,
-               let x1 = Double(rest[0]), let y1 = Double(rest[1]),
-               let x2 = Double(rest[2]), let y2 = Double(rest[3]) {
+               let x1 = parseFiniteCoord(rest[0]), let y1 = parseFiniteCoord(rest[1]),
+               let x2 = parseFiniteCoord(rest[2]), let y2 = parseFiniteCoord(rest[3]) {
                 return .drag(x1: x1, y1: y1, x2: x2, y2: y2)
             }
             return nil
@@ -148,7 +148,7 @@ public enum ActionCommand: Codable, Sendable, Equatable {
             return .press(rest.joined(separator: "+").lowercased())
         case "hold":
             guard let key = rest.first else { return nil }
-            let secs = rest.count >= 2 ? (Double(rest[1].replacingOccurrences(of: "s", with: "")) ?? 0.5) : 0.5
+            let secs = rest.count >= 2 ? parseFiniteSeconds(rest[1], default: 0.5) : 0.5
             return .hold(key.lowercased(), seconds: min(max(secs, 0.05), 10.0))
         case "scroll":
             guard let d = rest.first.flatMap({ ScrollDirection(rawValue: $0.lowercased()) }) else { return nil }
@@ -187,7 +187,7 @@ public enum ActionCommand: Codable, Sendable, Equatable {
             let target = rest.first ?? unquote(tailText)
             return target.isEmpty ? nil : .raycast(target)
         case "wait", "sleep":
-            let secs = rest.first.flatMap { Double($0.replacingOccurrences(of: "s", with: "")) } ?? 0.5
+            let secs = rest.first.map { parseFiniteSeconds($0, default: 0.5) } ?? 0.5
             return .wait(seconds: min(max(secs, 0.05), 30.0))
         case "numbers":
             if rest.first?.lowercased() == "off" || rest.first?.lowercased() == "hide" { return .hideNumbers }
@@ -217,6 +217,22 @@ public enum ActionCommand: Codable, Sendable, Equatable {
         }
     }
 
+    private static func safeCoord(_ v: Double) -> String {
+        guard v.isFinite else { return "0" }
+        let clamped = max(-65_536.0, min(65_536.0, v.rounded()))
+        return String(Int(clamped))
+    }
+
+    private static func parseFiniteCoord(_ s: String) -> Double? {
+        guard let v = Double(s), v.isFinite, abs(v) <= 65_536 else { return nil }
+        return v
+    }
+
+    private static func parseFiniteSeconds(_ s: String, default fallback: Double) -> Double {
+        guard let v = Double(s.replacingOccurrences(of: "s", with: "")), v.isFinite else { return fallback }
+        return v
+    }
+
     private static func parseClick(_ rest: [String], clicks: Int, button: String) -> ActionCommand? {
         guard !rest.isEmpty else { return nil }
         if rest.count == 1 {
@@ -229,7 +245,7 @@ public enum ActionCommand: Codable, Sendable, Equatable {
             }
             return .clickLabel(tok)
         }
-        if rest.count >= 2, let x = Double(rest[0]), let y = Double(rest[1]) {
+        if rest.count >= 2, let x = parseFiniteCoord(rest[0]), let y = parseFiniteCoord(rest[1]) {
             return .clickPoint(x: x, y: y, clicks: clicks, button: button)
         }
         return .clickLabel(rest.joined(separator: " "))

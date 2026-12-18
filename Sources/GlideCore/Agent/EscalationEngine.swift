@@ -352,7 +352,13 @@ public actor EscalationEngine {
             var promptParts: [String] = []
             if !config.customInstructions.isEmpty { promptParts.append("USER INSTRUCTIONS: \(config.customInstructions)") }
             if !prefs.isEmpty { promptParts.append("PREFERENCES: \(prefs.joined(separator: "; "))") }
-            if !appNotes.isEmpty { promptParts.append("APP NOTES (\(obsSnap.appName)): \(appNotes.map(\.note).joined(separator: "; "))") }
+            if !appNotes.isEmpty, let fencedNotes = MemoryStore.fenceAppNotes(appName: obsSnap.appName, notes: appNotes) {
+                promptParts.append(fencedNotes)
+            }
+            if stepCount == 1 && config.memoryEnabled && !practiceMode,
+               let memHint = await store.memory.hint(for: rawRequest, appName: obsSnap.appName) {
+                promptParts.append(memHint)
+            }
             if !runningSummary.isEmpty { promptParts.append("SO FAR: \(runningSummary)") }
             if mode == .guide { promptParts.append("MODE: guide (ONLY emit `guide`, `say`, or `done` commands)") }
             promptParts.append("GOAL: \(rawRequest)")
@@ -669,6 +675,7 @@ public actor EscalationEngine {
         pendingReason: String? = nil
     ) -> AgentRunResponse {
         let totalMs = elapsedMs(start)
+        let isOK = pendingCommand == nil && !cancelled && steps.last?.ok != false
         let rec = SixClockRecord(
             request: request,
             tier: tier,
@@ -680,7 +687,18 @@ public actor EscalationEngine {
             outputTokens: outTok,
             sentImage: sentImage
         )
-        Task { await store.appendTelemetry(rec) }
+        let snapshotApp = lastSnapshot?.appName ?? ""
+        let wasPractice = lastSnapshot?.isPractice == true
+        let memory = store.memory
+        Task {
+            await store.appendTelemetry(rec)
+            if !wasPractice && pendingCommand == nil && !steps.isEmpty {
+                let cfg = await store.loadConfig()
+                if cfg.memoryEnabled {
+                    await memory.recordRun(request: request, appName: snapshotApp, steps: steps, summary: summary, ok: isOK)
+                }
+            }
+        }
         return AgentRunResponse(
             request: request,
             tier: tier,

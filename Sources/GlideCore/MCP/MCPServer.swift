@@ -65,19 +65,22 @@ public actor MCPServer {
         }
     }
 
-    private func callTool(name: String, args: [String: Any]) async -> String {
-        let rpcMethod: String
-        var rpcParams: [String: AnyCodableValue] = [:]
+    public static var toolNames: [String] {
+        toolDefinitions.compactMap { $0["name"] as? String }
+    }
 
-        if let data = try? JSONSerialization.data(withJSONObject: args),
-           let decoded = try? JSONDecoder().decode([String: AnyCodableValue].self, from: data) {
-            rpcParams = decoded
-        }
+    public func callTool(name: String, params: [String: AnyCodableValue]) async -> String {
+        let rpcMethod: String
+        var rpcParams = params
 
         switch name {
         case "screen_snapshot": rpcMethod = "snapshot"
-        case "desktop_do": rpcMethod = "do"
-        case "desktop_approve": rpcMethod = "approve"
+        case "desktop_do":
+            rpcMethod = "do"
+            // Never let an MCP caller self-bypass review mode or risky-action confirmations.
+            rpcParams["autoApprove"] = .bool(false)
+        case "desktop_approve":
+            return "Denied: MCP callers cannot approve pending actions. Ask the user to approve in the Glide overlay, Raycast, Remote PWA, or via `glide approve`."
         case "desktop_find": rpcMethod = "find"
         case "desktop_guide": rpcMethod = "guide"
         case "manage_windows": rpcMethod = "tile"
@@ -95,6 +98,15 @@ public actor MCPServer {
             return str
         }
         return resp.error ?? (resp.ok ? "ok" : "error")
+    }
+
+    private func callTool(name: String, args: [String: Any]) async -> String {
+        var rpcParams: [String: AnyCodableValue] = [:]
+        if let data = try? JSONSerialization.data(withJSONObject: args),
+           let decoded = try? JSONDecoder().decode([String: AnyCodableValue].self, from: data) {
+            rpcParams = decoded
+        }
+        return await callTool(name: name, params: rpcParams)
     }
 
     private func sendResult(id: Any?, result: Any) {
@@ -128,26 +140,14 @@ public actor MCPServer {
         ],
         [
             "name": "desktop_do",
-            "description": "Execute a natural-language desktop command or Glide DSL through the 7-tier escalation ladder and SafetyGate.",
+            "description": "Execute a natural-language desktop command or Glide DSL through the 6-tier escalation ladder and SafetyGate. Risky actions require user approval outside MCP.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
                     "text": ["type": "string", "description": "Instruction or DSL line (e.g. 'click #4', 'scroll down', 'tile Safari left')."],
                     "mode": ["type": "string", "enum": ["guide", "review", "assist", "background", "drive", "dry-run"]],
-                    "autoApprove": ["type": "boolean"],
                 ],
                 "required": ["text"],
-            ],
-        ],
-        [
-            "name": "desktop_approve",
-            "description": "Execute a single pre-approved Glide DSL command with stale-target re-verification.",
-            "inputSchema": [
-                "type": "object",
-                "properties": [
-                    "command": ["type": "string", "description": "Exact DSL line returned by pendingCommand."],
-                ],
-                "required": ["command"],
             ],
         ],
         [

@@ -1,7 +1,7 @@
 import { getPreferenceValues } from "@raycast/api";
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -183,7 +183,17 @@ export async function callGlide<T = unknown>(
   const autoStart = options.autoStart ?? true;
 
   const attempt = async (): Promise<T> => {
-    const resp = await sendSocket<T>(method, params, socketPath, timeoutMs);
+    let outbound = params;
+    if (method === "approve" && typeof params.uiKey !== "string") {
+      try {
+        const keyPath = path.join(path.dirname(socketPath), "ui.key");
+        const uiKey = readFileSync(keyPath, "utf8").trim();
+        if (uiKey) outbound = { ...params, uiKey };
+      } catch {
+        // daemon will reject if ui.key is required
+      }
+    }
+    const resp = await sendSocket<T>(method, outbound, socketPath, timeoutMs);
     if (!resp.ok) throw new Error(resp.error || `Glide RPC '${method}' failed`);
     return resp.result as T;
   };

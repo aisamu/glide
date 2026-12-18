@@ -14,7 +14,7 @@ Inspired by the strongest ideas from `opensky`, `altitude`, `localdive`, `opendi
 
 *(Direct commands resolve on-device via T0–T2 without uploading pixels or calling an LLM. Open-ended multi-step visual tasks escalate to T4–T5 and are bounded by the configured local/cloud model's TTFT.)*
 
-## 7-Tier Local-First Escalation Ladder
+## 6-Tier Local-First Escalation Ladder
 
 | Tier | Mechanism | Typical Cost |
 | :--- | :--- | :--- |
@@ -24,7 +24,6 @@ Inspired by the strongest ideas from `opensky`, `altitude`, `localdive`, `opendi
 | **T3** | `ScreenCaptureKit` (persistent idle `SCStream`, password managers excluded) + Apple Vision OCR on ANE | 0 tokens, ~50–90 ms |
 | **T4** | Compact **delta-only** AX+OCR digest + single-pass logprobs decider + streaming 1-line DSL | ~150–400 text tokens, **0 pixels** |
 | **T5** | `Accelerate` (`vImage`) 8×6 tile-diff skips unchanged frames and sends **only the changed ROI crop** (max 512 px) | Minimal image tokens |
-| **T6** | Realtime multimodal streaming / duplex voice with hardware `VoiceProcessingIO` AEC | Live session |
 
 ## Fast Local Speech-to-Text (Apple Neural Engine)
 

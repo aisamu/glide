@@ -1,5 +1,36 @@
 import Foundation
 
+public enum VoiceMode: String, Codable, Sendable, CaseIterable {
+    /// Spoken utterances are routed to the desktop agent.
+    case agent
+    /// Spoken utterances are typed into the focused application.
+    case dictate
+
+    public var displayName: String {
+        switch self {
+        case .agent: return "Agent"
+        case .dictate: return "Dictate"
+        }
+    }
+}
+
+public enum DictationStyle: String, Codable, Sendable, CaseIterable {
+    /// Types recognized words as spoken.
+    case verbatim
+    /// Removes fillers, noise tags, stutters, and converts spoken punctuation.
+    case clean
+    /// Runs `clean`, then asks the configured model for a fast grammar-only pass (falls back to clean).
+    case polish
+
+    public var displayName: String {
+        switch self {
+        case .verbatim: return "Verbatim"
+        case .clean: return "Clean"
+        case .polish: return "Polish"
+        }
+    }
+}
+
 public struct GlideConfig: Codable, Sendable {
     public var provider: String
     public var deciderProvider: String?
@@ -16,6 +47,13 @@ public struct GlideConfig: Codable, Sendable {
     public var voiceLanguage: String
     public var whisperLocalURL: String?
     public var kokoroLocalURL: String?
+    public var ttsVoice: String?
+    public var ttsRate: Double
+    public var voiceMode: VoiceMode
+    public var dictationStyle: DictationStyle
+    public var addressCheck: Bool
+    public var earlyStart: Bool
+    public var memoryEnabled: Bool
     public var preferExactLabels: Bool
     public var enableSpeculativePrep: Bool
     public var excludedBundleIDs: [String]
@@ -63,6 +101,13 @@ public struct GlideConfig: Codable, Sendable {
             voiceLanguage: Locale.current.identifier,
             whisperLocalURL: nil,
             kokoroLocalURL: nil,
+            ttsVoice: nil,
+            ttsRate: 1.0,
+            voiceMode: .agent,
+            dictationStyle: .clean,
+            addressCheck: true,
+            earlyStart: true,
+            memoryEnabled: true,
             preferExactLabels: true,
             enableSpeculativePrep: false,
             excludedBundleIDs: defaultExcludedBundleIDs,
@@ -85,11 +130,9 @@ public struct GlideConfig: Codable, Sendable {
     }
 
     public static func recommendedDefaultProvider() -> String {
-        #if canImport(FoundationModels)
-        if #available(macOS 26, *) {
+        if AppleIntelligenceProvider.isAvailable {
             return "apple:foundation"
         }
-        #endif
         switch hardwareProfileName() {
         case "max": return "ollama:qwen3.5:27b"
         case "balanced": return "ollama:qwen3.5:4b"
@@ -113,6 +156,13 @@ public struct GlideConfig: Codable, Sendable {
         voiceLanguage: String = Locale.current.identifier,
         whisperLocalURL: String? = nil,
         kokoroLocalURL: String? = nil,
+        ttsVoice: String? = nil,
+        ttsRate: Double = 1.0,
+        voiceMode: VoiceMode = .agent,
+        dictationStyle: DictationStyle = .clean,
+        addressCheck: Bool = true,
+        earlyStart: Bool = true,
+        memoryEnabled: Bool = true,
         preferExactLabels: Bool = true,
         enableSpeculativePrep: Bool = false,
         excludedBundleIDs: [String] = GlideConfig.defaultExcludedBundleIDs,
@@ -140,6 +190,13 @@ public struct GlideConfig: Codable, Sendable {
         self.voiceLanguage = voiceLanguage
         self.whisperLocalURL = whisperLocalURL
         self.kokoroLocalURL = kokoroLocalURL
+        self.ttsVoice = ttsVoice
+        self.ttsRate = ttsRate
+        self.voiceMode = voiceMode
+        self.dictationStyle = dictationStyle
+        self.addressCheck = addressCheck
+        self.earlyStart = earlyStart
+        self.memoryEnabled = memoryEnabled
         self.preferExactLabels = preferExactLabels
         self.enableSpeculativePrep = enableSpeculativePrep
         self.excludedBundleIDs = excludedBundleIDs
@@ -171,6 +228,13 @@ public struct GlideConfig: Codable, Sendable {
         self.voiceLanguage = (try? c.decode(String.self, forKey: .voiceLanguage)) ?? d.voiceLanguage
         self.whisperLocalURL = try? c.decodeIfPresent(String.self, forKey: .whisperLocalURL)
         self.kokoroLocalURL = try? c.decodeIfPresent(String.self, forKey: .kokoroLocalURL)
+        self.ttsVoice = try? c.decodeIfPresent(String.self, forKey: .ttsVoice)
+        self.ttsRate = (try? c.decode(Double.self, forKey: .ttsRate)) ?? d.ttsRate
+        self.voiceMode = (try? c.decode(VoiceMode.self, forKey: .voiceMode)) ?? d.voiceMode
+        self.dictationStyle = (try? c.decode(DictationStyle.self, forKey: .dictationStyle)) ?? d.dictationStyle
+        self.addressCheck = (try? c.decode(Bool.self, forKey: .addressCheck)) ?? d.addressCheck
+        self.earlyStart = (try? c.decode(Bool.self, forKey: .earlyStart)) ?? d.earlyStart
+        self.memoryEnabled = (try? c.decode(Bool.self, forKey: .memoryEnabled)) ?? d.memoryEnabled
         self.preferExactLabels = (try? c.decode(Bool.self, forKey: .preferExactLabels)) ?? d.preferExactLabels
         self.enableSpeculativePrep = (try? c.decode(Bool.self, forKey: .enableSpeculativePrep)) ?? d.enableSpeculativePrep
         self.excludedBundleIDs = (try? c.decode([String].self, forKey: .excludedBundleIDs)) ?? d.excludedBundleIDs

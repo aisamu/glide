@@ -166,7 +166,7 @@ public actor LocalCommandRouter {
             if rawTarget.hasPrefix("#"), let num = Int(rawTarget.dropFirst()) {
                 return remember([.clickIndex(num)])
             }
-            if parts.count == 2, let x = Double(parts[0]), let y = Double(parts[1]) {
+            if parts.count == 2, let x = Double(parts[0]), let y = Double(parts[1]), x.isFinite, y.isFinite, abs(x) <= 65_536, abs(y) <= 65_536 {
                 return remember([.clickPoint(x: x, y: y)])
             }
             let target = cleanTargetNoun(rawTarget)
@@ -197,7 +197,7 @@ public actor LocalCommandRouter {
     public func stripPoliteness(_ s: String) -> String {
         var out = s.trimmingCharacters(in: .whitespacesAndNewlines)
         let prefixes = [
-            #"^(?:hey|hi|ok|okay)[,\s]+glide(?:\s*well|w\w{0,3})?[,.\s]+"#,
+            #"^(?:hey|hay|hi|ok|okay)[,\s]+glide(?:\s*well|w\w{0,3})?[,.\s]+"#,
             #"^(?:um|uh|er|ah|like|so|well|actually)[,\s]+"#,
             #"^(?:can|could|would|will)\s+you\s+(?:please\s+)?"#,
             #"^please\s+"#,
