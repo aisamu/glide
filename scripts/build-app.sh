@@ -64,7 +64,7 @@ if [[ "$ARCH" == "arm64" ]]; then
 fi
 
 echo "Building Glide $VERSION ($BUILD_NUMBER) for $ARCH using $SWIFT..."
-"$SWIFT" build -c release "${CC_FLAGS[@]}" "${CXX_FLAGS[@]}"
+"$SWIFT" build -c release "${CC_FLAGS[@]}" ${CXX_FLAGS[@]+"${CXX_FLAGS[@]}"}
 
 BIN_DIR="$("$SWIFT" build -c release --show-bin-path)"
 
@@ -139,8 +139,8 @@ if command -v codesign >/dev/null 2>&1; then
   done < <(find "$CONTENTS" \( -name "*.dylib" -o -name "*.framework" -o -name "*.bundle" \) -print0 2>/dev/null)
 
   codesign "${SIGN_OPTS[@]}" --identifier "${BUNDLE_ID}.cli" "$RESOURCES/bin/glide"
-  codesign "${SIGN_OPTS[@]}" "${APP_SIGN_OPTS[@]}" --identifier "$BUNDLE_ID" "$MACOS_DIR/GlideApp"
-  codesign "${SIGN_OPTS[@]}" "${APP_SIGN_OPTS[@]}" --identifier "$BUNDLE_ID" "$APP_DIR"
+  codesign "${SIGN_OPTS[@]}" ${APP_SIGN_OPTS[@]+"${APP_SIGN_OPTS[@]}"} --identifier "$BUNDLE_ID" "$MACOS_DIR/GlideApp"
+  codesign "${SIGN_OPTS[@]}" ${APP_SIGN_OPTS[@]+"${APP_SIGN_OPTS[@]}"} --identifier "$BUNDLE_ID" "$APP_DIR"
   codesign --verify --deep --strict "$APP_DIR"
 fi
 
