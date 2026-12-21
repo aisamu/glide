@@ -15,6 +15,8 @@ final class OverlayController: OverlaySink, DaemonUIHandler {
     private let dictation = DictationSession()
     private var lastAgentSummary = ""
     private var earlyTranscriptNormalized: String?
+    /// Whether ⌃Space is still held; voice capture takes seconds to start, so a release can arrive first.
+    private var pttHeld = false
 
     init(engine: EscalationEngine) {
         self.engine = engine
@@ -90,6 +92,7 @@ final class OverlayController: OverlaySink, DaemonUIHandler {
     }
 
     func startPTT() {
+        pttHeld = true
         guard !voice.isListening else { return }
         speaker.stop()
         Task {
@@ -99,6 +102,10 @@ final class OverlayController: OverlaySink, DaemonUIHandler {
                 self.showPill(expanded: false)
                 do {
                     try self.voice.start(config: cfg, pushToTalk: true)
+                    if !self.pttHeld {
+                        // Released while capture was starting: commit what was heard instead of recording on.
+                        self.voice.stop(commit: true)
+                    }
                 } catch {
                     self.model.replyText = error.localizedDescription
                 }
@@ -107,6 +114,7 @@ final class OverlayController: OverlaySink, DaemonUIHandler {
     }
 
     func stopPTT() {
+        pttHeld = false
         guard voice.isListening else { return }
         voice.stop(commit: true)
     }
@@ -210,6 +218,10 @@ final class OverlayController: OverlaySink, DaemonUIHandler {
             guard let self else { return }
             self.model.transcript = ""
             self.handleSpokenFinal(text)
+        }
+        voice.onNothingHeard = { [weak self] reason in
+            self?.model.transcript = ""
+            self?.model.replyText = "Heard nothing: \(reason)."
         }
         voice.onSpeakerRejected = { [weak self] score in
             self?.model.replyText = String(format: "Voice ID ignored non-owner speech (%.2f).", score)

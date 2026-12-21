@@ -54,6 +54,9 @@ public final class VoiceEngine: NSObject {
     public var onSpeakerRejected: ((Float) -> Void)?
     public var onStateChange: ((Bool) -> Void)?
     public var onAudioLevel: ((Float) -> Void)?
+    /// Called when a committed utterance produced no transcript, with the reason to show.
+    public var onNothingHeard: ((String) -> Void)?
+    private static let log = Logger(subsystem: "dev.glide.Glide", category: "voice")
 
     private let audioEngine = AVAudioEngine()
     private let collector = PCMCollector()
@@ -117,6 +120,8 @@ public final class VoiceEngine: NSObject {
         pushToTalk: Bool = false
     ) throws {
         guard !isListening else { return }
+        let startedAt = CFAbsoluteTimeGetCurrent()
+        Self.log.info("start engine=\(engine, privacy: .public) model=\(model.rawValue, privacy: .public) ptt=\(pushToTalk, privacy: .public)")
         self.activeEngine = engine.lowercased()
         self.activeModel = model
         self.activeLanguage = localeIdentifier
@@ -254,6 +259,7 @@ public final class VoiceEngine: NSObject {
 
         audioEngine.prepare()
         try audioEngine.start()
+        Self.log.info("audio running after \(Int((CFAbsoluteTimeGetCurrent() - startedAt) * 1000), privacy: .public) ms, input \(inputFormat.sampleRate, privacy: .public) Hz x\(inputFormat.channelCount, privacy: .public)")
         isListening = true
         onStateChange?(true)
     }
@@ -288,11 +294,19 @@ public final class VoiceEngine: NSObject {
         isListening = false
         onStateChange?(false)
 
+        let seconds = Double(samples.count) / 16_000.0
+        let level = FluidAudioSTT.rms(of: samples)
+        Self.log.info("stop commit=\(commit, privacy: .public) audio=\(seconds, format: .fixed(precision: 2), privacy: .public)s rms=\(level, format: .fixed(precision: 4), privacy: .public) heard=\(didHearSpeech, privacy: .public) partial=\(partialFallback.count, privacy: .public) chars")
         guard commit else { return }
+        let nothingHeard: @MainActor (String) -> Void = { [weak self] reason in
+            Self.log.notice("no transcript: \(reason, privacy: .public)")
+            self?.onNothingHeard?(reason)
+        }
 
         let voiceIDEnabled = useVoiceID
         let deliverFinal: @MainActor (String) -> Void = { [weak self] text in
             guard let self, !text.isEmpty else { return }
+            Self.log.info("final \(text.count, privacy: .public) chars: \(text, privacy: .public)")
             guard voiceIDEnabled, samples.count >= 8_000 else {
                 self.onFinalTranscript?(text)
                 return
@@ -332,10 +346,20 @@ public final class VoiceEngine: NSObject {
             let model = activeModel
             onPartialTranscript?(partialFallback.isEmpty ? "Transcribing on Neural Engine…" : partialFallback)
             Task {
-                if let res = try? await FluidAudioSTT.shared.transcribe(samples16k: samples, model: model, reuse: reuse), !res.text.isEmpty {
-                    await MainActor.run { deliverFinal(res.text) }
-                } else if !partialFallback.isEmpty {
+                var failure = "no words recognised in \(String(format: "%.1f", seconds)) s of audio (level \(String(format: "%.4f", level)))"
+                do {
+                    let res = try await FluidAudioSTT.shared.transcribe(samples16k: samples, model: model, reuse: reuse)
+                    if !res.text.isEmpty {
+                        await MainActor.run { deliverFinal(res.text) }
+                        return
+                    }
+                } catch {
+                    failure = "transcription failed: \(error.localizedDescription)"
+                }
+                if !partialFallback.isEmpty {
                     await MainActor.run { deliverFinal(partialFallback) }
+                } else {
+                    await MainActor.run { nothingHeard(failure) }
                 }
             }
             return
@@ -355,6 +379,10 @@ public final class VoiceEngine: NSObject {
 
         if !partialFallback.isEmpty {
             deliverFinal(partialFallback)
+        } else {
+            nothingHeard(samples.count < 1600
+                ? "only \(String(format: "%.2f", seconds)) s of audio captured"
+                : "no speech detected in \(String(format: "%.1f", seconds)) s of audio")
         }
     }
 
