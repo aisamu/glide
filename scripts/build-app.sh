@@ -55,8 +55,9 @@ fi
 # Portable Apple Silicon baseline (apple-m1) for distributed builds so newer build hosts
 # do not emit instructions that SIGILL on M1. Opt in locally with GLIDE_NATIVE_CPU=1.
 # Also remap build root paths so host workspace directories are never embedded in release binaries.
+SCRATCH_PATH="${GLIDE_SCRATCH_PATH:-$ROOT_DIR/.build}"
 CC_FLAGS=(-Xcc -O3 -Xcc "-ffile-prefix-map=${ROOT_DIR}=." -Xcxx "-ffile-prefix-map=${ROOT_DIR}=.")
-SWIFTC_FLAGS=(-Xswiftc -debug-prefix-map -Xswiftc "${ROOT_DIR}=." -Xswiftc -file-prefix-map -Xswiftc "${ROOT_DIR}=.")
+SWIFTC_FLAGS=(-Xswiftc -file-prefix-map -Xswiftc "${ROOT_DIR}=.")
 if [[ "$ARCH" == "arm64" ]]; then
   if [[ "${GLIDE_NATIVE_CPU:-0}" == "1" ]]; then
     CC_FLAGS+=(-Xcc -mcpu=native)
@@ -66,9 +67,10 @@ if [[ "$ARCH" == "arm64" ]]; then
 fi
 
 echo "Building Glide $VERSION ($BUILD_NUMBER) for $ARCH using $SWIFT..."
-"$SWIFT" build -c release "${CC_FLAGS[@]}" "${SWIFTC_FLAGS[@]}" "${CXX_FLAGS[@]}"
+"$SWIFT" build -c release --scratch-path "$SCRATCH_PATH" --product GlideApp "${CC_FLAGS[@]}" "${SWIFTC_FLAGS[@]}" "${CXX_FLAGS[@]}"
+"$SWIFT" build -c release --scratch-path "$SCRATCH_PATH" --product glide "${CC_FLAGS[@]}" "${SWIFTC_FLAGS[@]}" "${CXX_FLAGS[@]}"
 
-BIN_DIR="$("$SWIFT" build -c release --show-bin-path)"
+BIN_DIR="$("$SWIFT" build -c release --scratch-path "$SCRATCH_PATH" --show-bin-path)"
 
 rm -rf "$APP_DIR"
 mkdir -p "$MACOS_DIR" "$RESOURCES/bin"
@@ -141,7 +143,11 @@ if command -v codesign >/dev/null 2>&1; then
   fi
 
   # Sign nested code inside-out (avoid deprecated --deep, which breaks notarization).
+  # Skip resource-only SwiftPM .bundle folders that lack an Info.plist (sealed by the outer app's CodeResources).
   while IFS= read -r -d '' item; do
+    if [[ "$item" == *.bundle && ! -f "$item/Info.plist" && ! -f "$item/Contents/Info.plist" ]]; then
+      continue
+    fi
     codesign "${SIGN_OPTS[@]}" "$item"
   done < <(find "$CONTENTS" \( -name "*.dylib" -o -name "*.framework" -o -name "*.bundle" \) -print0 2>/dev/null)
 
