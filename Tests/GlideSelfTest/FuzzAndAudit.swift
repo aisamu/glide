@@ -400,6 +400,20 @@ enum FuzzAndAudit {
                 let memList = await sendOffPool(DaemonRequest(method: "memory.list"))
                 check(memList?.ok == true, "live socket memory.list ok")
 
+                // New undo, watchers.cancel, and approve(allowForSession) RPCs over real socket
+                let undoResp = await sendOffPool(DaemonRequest(method: "undo"))
+                check(undoResp?.ok == true, "live socket undo ok")
+                let cancelWatch = await sendOffPool(DaemonRequest(method: "watchers.cancel"))
+                check(cancelWatch?.ok == true, "live socket watchers.cancel ok")
+                if let uiKey {
+                    let allowSess = await sendOffPool(DaemonRequest(method: "approve", params: [
+                        "command": .string("wait 0.01"),
+                        "uiKey": .string(uiKey),
+                        "allowForSession": .bool(true),
+                    ]))
+                    check(allowSess?.ok == true, "live socket approve(allowForSession) ok")
+                }
+
                 // Concurrent 12 clients hammering ping + malformed JSON (run on GCD so we don't starve Swift's cooperative pool)
                 let okConcurrent: Int = await withTaskGroup(of: Bool.self) { group in
                     for i in 0..<12 {
@@ -470,6 +484,290 @@ enum FuzzAndAudit {
                 check(false, "Live DaemonServer failed to start: \(error)")
             }
             check(UIKeyManager.readKey(at: server.uiKeyPath) == nil, "ui.key deleted after DaemonServer.stop()")
+        }
+
+        // 11. SecretScrubber fast-prefilter differential fuzzing (zero false negatives across 5,000 inputs)
+        do {
+            let t0 = CFAbsoluteTimeGetCurrent()
+            // Construct synthetic test tokens programmatically so secret scanners never flag test fixtures.
+            let secretSeeds = [
+                "sk-ant-" + "1234567890abcdef",
+                "sk_live_" + "1234567890abcdef",
+                "rk_test_" + "1234567890abcdef",
+                "whsec_" + "1234567890abcdefghij",
+                "xi_" + "1234567890abcdefghij",
+                "ghp_" + "1234567890abcdef1234567890abcdef",
+                "github_pat_" + "1234567890abcdef1234567",
+                "glpat-" + "1234567890abcdefghij",
+                "npm_" + "1234567890abcdef1234567890abcdef",
+                "hf_" + "1234567890abcdefghijklmnop",
+                "gsk_" + "1234567890abcdefghij",
+                "xai-" + "1234567890abcdefghij",
+                "tgp_v1_" + "1234567890abcdefghij",
+                "pypi-" + "1234567890abcdefghij",
+                "vck_" + "1234567890abcdefghij",
+                "AKIA" + "IOSFODNN7EXAMPLE",
+                "ASIA" + "IOSFODNN7EXAMPLE",
+                "xoxb-" + "1234567890-abcdef123456",
+                "xapp-" + "1-A12345678-1234567890",
+                "hooks.slack.com/" + "services/T00000000/B00000000/XXXXXXXXXXXXXXXXXXXXXXXX",
+                "AIza" + "SyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe",
+                "ya29." + "a0AfH6SMBx1234567890abcdef",
+                "GOCSPX-" + "1234567890abcdefghij",
+                "shpat_" + String(repeating: "01234567", count: 4),
+                "dop_v1_" + String(repeating: "01234567", count: 8),
+                "123456789:" + "AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw1",
+                "eyJ" + "hbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.sigvalue123",
+                "Bearer " + "abcdef123456",
+                "basic " + "YWxhZGRpbjpvcGVuc2VzYW1l",
+                "-----BEGIN PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END PRIVATE KEY-----",
+                "123-45-6789", "4111 1111 1111 1111", "DE89 3704 0044 0532 0130 00",
+                "https://user:pass@example.com/path", "API_KEY=supersecret1234",
+                "curl --token mysecret12345 https://example.com",
+            ]
+            var falseNegatives = 0
+            for seed in secretSeeds {
+                let s = "prefix " + seed + " suffix"
+                if !SecretScrubber.mightContainSecretFast(s) { falseNegatives += 1 }
+                if !SecretScrubber.containsSecret(s) { check(false, "SecretScrubber missed seed: \(seed.prefix(16))") }
+            }
+            // Differential fuzz: compare fast path vs bypassed full regex path (`extraSecrets: ["__sentinel_never_present__"]`).
+            for _ in 0..<5_000 {
+                let base = rng.randString(maxLen: 14, alphabet: evilTokens)
+                let candidate = rng.int(0..<5) == 0 ? (base + " " + rng.pick(secretSeeds)) : base
+                let fullScrubbed = SecretScrubber.scrub(candidate, extraSecrets: ["__sentinel_never_present_xyz__"])
+                if fullScrubbed != candidate && !SecretScrubber.mightContainSecretFast(candidate) {
+                    falseNegatives += 1
+                }
+            }
+            check(falseNegatives == 0, "SecretScrubber.mightContainSecretFast had 0 false negatives across 5k fuzz (got \(falseNegatives))")
+            let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+            notes.append(String(format: "SecretScrubber prefilter differential: 5k inputs, 0 false negatives in %.1f ms", ms))
+        }
+
+        // 12. PrivacyPolicy & PixelRedactor edge/adversarial fuzzing
+        do {
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let weirdCoords: [Double] = [-99999, -1, 0, 0.5, 32, 64, 99999, .nan, .infinity, -.infinity]
+            var rects: [ScreenRect] = []
+            for _ in 0..<1_000 {
+                rects.append(ScreenRect(
+                    x: rng.pick(weirdCoords), y: rng.pick(weirdCoords),
+                    width: rng.pick(weirdCoords), height: rng.pick(weirdCoords)
+                ))
+            }
+            let pxRects = PixelRedactor.pixelRects(
+                forLogicalRects: rects,
+                displayBounds: ScreenRect(x: 0, y: 0, width: 1440, height: 900),
+                imageWidth: 128,
+                imageHeight: 128
+            )
+            check(pxRects.allSatisfy { $0.origin.x.isFinite && $0.origin.y.isFinite && $0.width > 0 && $0.height > 0 && $0.maxX <= 128.01 && $0.maxY <= 128.01 }, "PixelRedactor clamps all 1k fuzz rects within image bounds")
+            if let ctx = CGContext(
+                data: nil, width: 64, height: 64, bitsPerComponent: 8, bytesPerRow: 256,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ), let img = ctx.makeImage() {
+                let redacted = PixelRedactor.applyBlockedRects(Array(pxRects.prefix(100)), to: img)
+                check(redacted.width == 64 && redacted.height == 64, "PixelRedactor applies 100 fuzz rects cleanly")
+            }
+            for _ in 0..<1_000 {
+                let app = rng.randString(maxLen: 8, alphabet: evilTokens)
+                let bid = rng.randString(maxLen: 8, alphabet: evilTokens)
+                _ = PrivacyPolicy.isPrivacyProtected(appName: app, bundleID: bid)
+            }
+            let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+            notes.append(String(format: "PrivacyPolicy + PixelRedactor: 1k rects + 1k app checks in %.1f ms", ms))
+        }
+
+        // 13. SafetyGate Benson-hardening fuzz (obfuscated credentials, URLs, openApp, web-taint, session allowlist)
+        do {
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let gate = SafetyGate()
+            let credSnippets = [
+                "security find-generic-password", "security dump-keychain",
+                "~/.ssh/id_rsa", "~/.aws/credentials", "~/.kube/config",
+                "defaults write dev.glide.Glide allowCloud -bool true",
+                "cat ~/Library/Caches/dev.glide/ui.key",
+            ]
+            let obfuscators = ["'", "\"", "\\", "\u{200B}", "\u{FEFF}"]
+            for cred in credSnippets {
+                var obf = ""
+                for (idx, ch) in cred.enumerated() {
+                    if idx % 3 == 1 { obf += rng.pick(obfuscators) }
+                    obf.append(ch)
+                }
+                let termSnap = ScreenSnapshot(appName: "Terminal", displayBounds: ScreenRect(x: 0, y: 0, width: 1440, height: 900))
+                if case .deny = await gate.evaluate(command: .type(obf), mode: .drive, snapshot: termSnap) {
+                    check(true, "blocked obfuscated cred")
+                } else {
+                    check(false, "SafetyGate missed obfuscated credential payload: \(cred)")
+                }
+            }
+
+            let badURLs = [
+                "javascript:alert(1)", "   JaVaScRiPt:alert(1)", "data:text/html,<script>alert(1)</script>",
+                "blob:https://example.com/123", "file:///etc/passwd", "chrome://settings",
+                "https://user:pass@example.com", "https://example.com/\nEvil",
+                "https://evil.example/?k=ghp%5F1234567890abcdef1234567890abcdef",
+            ]
+            for u in badURLs {
+                if case .deny = await gate.evaluate(command: .openURL(u), mode: .drive, snapshot: nil) {
+                    check(true, "blocked unsafe URL")
+                } else {
+                    check(false, "SafetyGate allowed unsafe URL: \(u)")
+                }
+            }
+
+            let badApps = ["--flag", "../Secret.app", "/tmp/evil.app", "Safari\0evil", "1Password", "Bitwarden", "Glide", "SecurityAgent", "Keychain Access"]
+            for a in badApps {
+                if case .deny = await gate.evaluate(command: .openApp(a), mode: .drive, snapshot: nil) {
+                    check(true, "blocked unsafe openApp")
+                } else {
+                    check(false, "SafetyGate allowed unsafe openApp: \(a)")
+                }
+            }
+
+            // Randomized 3,000 openApp / openURL / web-tainted evaluations
+            await gate.markWebTainted(host: "example.com")
+            let apps = ["Safari", "Terminal", "1Password", "Glide", "Notes", "Ghostty", "Arc"]
+            for _ in 0..<3_000 {
+                let app = rng.pick(apps)
+                let snap = ScreenSnapshot(appName: app, displayBounds: ScreenRect(x: 0, y: 0, width: 1440, height: 900))
+                let s = rng.randString(maxLen: 12, alphabet: evilTokens)
+                let cmd: ActionCommand
+                switch rng.int(0..<4) {
+                case 0: cmd = .openApp(s)
+                case 1: cmd = .openURL(s)
+                case 2: cmd = .type(s)
+                default: cmd = .press(rng.pick(["cmd+space", "cmd+v", "return", "cmd+q", s]))
+                }
+                let dec = await gate.evaluate(command: cmd, mode: .drive, snapshot: snap)
+                if PrivacyPolicy.isPrivacyProtected(appName: app) {
+                    if case .type = cmd, dec == .allow {
+                        check(false, "allowed typing inside protected app \(app)")
+                    }
+                }
+            }
+            let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+            notes.append(String(format: "SafetyGate hardening fuzz: 3k web-tainted/URL/app/cred checks in %.1f ms", ms))
+        }
+
+        // 14. Voice DSP & controller pure-helper fuzzing (NaN, Inf, wrap-around, extreme lengths)
+        do {
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let loopback = SystemAudioLoopback()
+            let specialFloats: [Float] = [0, -0, 1, -1, 0.0001, 0.05, 0.5, 100, -100, .nan, .infinity, -.infinity]
+            for i in 0..<400 {
+                let count = rng.int(0..<600)
+                var samples = [Float](repeating: 0, count: count)
+                for j in 0..<count {
+                    samples[j] = (i % 5 == 0) ? rng.pick(specialFloats) : Float(Int(bitPattern: UInt(truncatingIfNeeded: rng.next())) % 1000) / 1000.0 - 0.5
+                }
+                let norm = SileroVADController.normalizedChunkForVAD(samples)
+                check(norm.count == samples.count, "SileroVAD preserves chunk count")
+                if i % 5 != 0 {
+                    loopback.writeSamplesForTesting(samples)
+                    let rd = loopback.readRecent(count: rng.int(0..<1000))
+                    check(rd.rms.isFinite && rd.rms >= 0, "SystemAudioLoopback RMS is finite")
+                }
+                let padded = SmartTurnController.buildPaddedWindow(from: samples, targetCount: 128)
+                check(padded.count == 128, "SmartTurn padded window size exact")
+                let adj = SmartTurnController.adjustedSilenceMs(baseMs: Double(rng.int(100..<2000)), probability: rng.pick(specialFloats))
+                check(adj.isFinite, "SmartTurn adjustedSilenceMs finite")
+
+                let vecA = Array(samples.prefix(16))
+                let vecB = Array(samples.suffix(16))
+                let unit = SpeakerVerifierController.l2Normalize(vecA)
+                check(unit.allSatisfy(\.isFinite), "Voice ID l2Normalize finite")
+                let cos = SpeakerVerifierController.cosineSimilarity(vecA, vecB)
+                check(cos.isFinite && cos >= -1.0 && cos <= 1.0, "Voice ID cosineSimilarity in [-1, 1]")
+                let ema = SpeakerVerifierController.emaBlend(current: vecA, sample: vecB, alpha: rng.pick(specialFloats))
+                check(ema.allSatisfy(\.isFinite), "Voice ID emaBlend finite")
+            }
+
+            // Delay estimator edge cases (empty, tiny, NaN)
+            _ = SpeechEnhancerController.estimateDelaySamples(mic: [], reference: [])
+            _ = SpeechEnhancerController.estimateDelaySamples(mic: [1, 2, 3], reference: [1, 2, 3])
+            _ = SpeechEnhancerController.estimateDelaySamples(mic: [Float](repeating: .nan, count: 128), reference: [Float](repeating: 0.1, count: 512))
+            _ = SpeechEnhancerController.alignedReference(reference: [1, 2, 3], delaySamples: 1000, count: 64)
+
+            // Adversarial download URLs for SmartTurn
+            let evilURLs = [
+                "http://huggingface.co/model",
+                "https://huggingface.co:8443/model",
+                "https://user:pass@huggingface.co/model",
+                "https://huggingface.co.evil.com/model",
+                "https://evil-huggingface.co/model",
+                "https://huggingface.co./model",
+                "file:///etc/passwd",
+            ]
+            for u in evilURLs {
+                check(!SmartTurnController.isTrustedDownloadURL(URL(string: u)), "SmartTurn rejected untrusted URL: \(u)")
+            }
+            let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+            notes.append(String(format: "Voice DSP/controllers fuzz: 400 NaN/Inf/wrap trials + URL checks in %.1f ms", ms))
+        }
+
+        // 15. ActionJournal + LocalWatcherManager + VisionOCR hit-selection fuzzing (5,000 inputs)
+        do {
+            let t0 = CFAbsoluteTimeGetCurrent()
+            for _ in 0..<5_000 {
+                let s = rng.randString(maxLen: 16, alphabet: evilTokens)
+                _ = ActionJournal.isRewindCommand(s)
+                _ = LocalWatcherManager.isCancelWatchersCommand(s)
+                _ = LocalWatcherManager.parseWatchCommand(s)
+            }
+            for _ in 0..<500 {
+                let n = rng.int(0..<12)
+                var entries: [ActionJournal.ReversibleEntry] = []
+                for k in 0..<n {
+                    switch rng.int(0..<5) {
+                    case 0: entries.append(.switchedFromApp(bundleID: "com.test.app\(k)", appName: "App\(k)"))
+                    case 1: entries.append(.openedURL(url: "https://example.com/\(k)"))
+                    case 2: entries.append(.typedText(charCount: k, bundleID: "com.test.app\(k)"))
+                    case 3: entries.append(.replacedSelection(charCount: k, bundleID: nil))
+                    default: entries.append(.modifiedClipboard(previousText: k % 2 == 0 ? "prev\(k)" : nil))
+                    }
+                }
+                _ = ActionJournal.summarize(entries: entries)
+                let plan = ActionJournal.rewindPlan(for: entries)
+                check(plan.count <= n, "ActionJournal rewindPlan bounded by entry count")
+            }
+            for _ in 0..<500 {
+                let m = rng.int(0..<10)
+                var cands: [(hit: OCRHit, isExact: Bool)] = []
+                for _ in 0..<m {
+                    let x = Double(rng.int(0..<1440))
+                    let y = Double(rng.int(0..<900))
+                    let hit = OCRHit(text: "tok", frame: ScreenRect(x: x, y: y, width: 40, height: 16), center: CGPoint(x: x + 20, y: y + 8), confidence: Double(rng.int(0..<100)) / 100.0)
+                    cands.append((hit, rng.int(0..<2) == 0))
+                }
+                let picked = VisionOCR.selectBestOCRHit(cands, nearPoint: rng.int(0..<2) == 0 ? CGPoint(x: 500, y: 400) : nil)
+                check((m == 0) == (picked == nil), "VisionOCR.selectBestOCRHit non-nil iff candidates non-empty")
+            }
+            let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+            notes.append(String(format: "ActionJournal + LocalWatcher + VisionOCR fuzz: 6k trials in %.1f ms", ms))
+        }
+
+        // 16. OpenAIResponsesProvider JSON/WebSocket/SSE parser fuzzing (2,000 random buffers)
+        do {
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let oai = OpenAIResponsesProvider(model: "gpt-5.4-mini", apiKey: "sk-test-123", fastMode: true, webSocketMode: true)
+            for _ in 0..<2_000 {
+                let d = rng.randData(maxLen: 256)
+                _ = try? OpenAIResponsesProvider.parseCompleteResponse(d)
+                let s = String(decoding: d, as: UTF8.self)
+                _ = OpenAIResponsesProvider.isImageDetailError(s)
+            }
+            // Valid nested output[].content[].text fallback format
+            let nestedJSON = Data("{\"id\":\"resp_nested\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"click #1\"},{\"type\":\"output_text\",\"text\":\"done \\\"ok\\\"\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}".utf8)
+            let parsedNested = try? OpenAIResponsesProvider.parseCompleteResponse(nestedJSON)
+            check(parsedNested?.text == "click #1\ndone \"ok\"" && parsedNested?.responseID == "resp_nested", "Responses API parses nested message output array")
+            let req = ModelRequest(systemPrompt: "sys", userPrompt: "hi", jpegImage: Data([0xFF, 0xD8]), maxTokens: 64)
+            let ev = oai.buildWebSocketCreateEvent(req, previousResponseID: "resp_nested")
+            check((ev["store"] as? Bool) == false && (ev["previous_response_id"] as? String) == "resp_nested", "Responses WS create event valid")
+            let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+            notes.append(String(format: "OpenAIResponsesProvider fuzz: 2k random buffers + nested parse in %.1f ms", ms))
         }
 
         return (passed, failed, notes)

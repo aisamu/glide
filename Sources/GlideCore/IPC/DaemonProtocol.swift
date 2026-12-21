@@ -203,8 +203,24 @@ public actor DaemonDispatcher {
                 return DaemonResponse(id: req.id, ok: false, error: "Missing 'command' parameter.")
             }
             let mode = p["mode"]?.stringValue.flatMap(DelegationMode.init(rawValue:))
-            let res = await engine.approveAndExecute(dslLine: cmd, modeOverride: mode)
+            let allowForSession = p["allowForSession"]?.boolValue ?? false
+            let res = await engine.approveAndExecute(dslLine: cmd, modeOverride: mode, allowForSession: allowForSession)
             return DaemonResponse(id: req.id, ok: res.ok, result: AnyCodableValue.fromEncodable(res))
+
+        case "undo":
+            let msg = await ActionJournal.shared.rewindLastTask()
+            return DaemonResponse(id: req.id, ok: true, result: .object(["message": .string(msg)]))
+
+        case "watch":
+            guard let text = p["text"]?.stringValue, !text.isEmpty else {
+                return DaemonResponse(id: req.id, ok: false, error: "Missing 'text' parameter.")
+            }
+            let res = await engine.run(request: text)
+            return DaemonResponse(id: req.id, ok: true, result: AnyCodableValue.fromEncodable(res))
+
+        case "watchers.cancel":
+            await MainActor.run { LocalWatcherManager.shared.cancelAll() }
+            return DaemonResponse(id: req.id, ok: true, result: .object(["cancelled": .bool(true)]))
 
         case "snapshot":
             let cfg = await engine.store.loadConfig()
@@ -241,6 +257,16 @@ public actor DaemonDispatcher {
             if match == nil {
                 obs = await engine.perception.observe(config: cfg, includeOCR: true, includeImage: false)
                 (match, unique) = AccessibilityReader.match(query: query, in: obs.snapshot.elements)
+                if let exactHit = await engine.perception.findOCRText(query, config: cfg) {
+                    match = ScreenElement(
+                        index: match?.index ?? 0,
+                        role: "AXStaticText",
+                        label: exactHit.text,
+                        frame: exactHit.frame,
+                        source: .visionOCR,
+                        confidence: exactHit.confidence
+                    )
+                }
             }
             return DaemonResponse(id: req.id, ok: match != nil, result: .object([
                 "found": .bool(match != nil),
@@ -294,6 +320,7 @@ public actor DaemonDispatcher {
 
         case "stop":
             await engine.cancel()
+            await MainActor.run { LocalWatcherManager.shared.cancelAll() }
             await uiHandler?.clearAnnotations()
             return DaemonResponse(id: req.id, ok: true, result: .object(["stopped": .bool(true)]))
 

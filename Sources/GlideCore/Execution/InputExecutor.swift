@@ -8,6 +8,10 @@ import Foundation
 /// 1. Background `AXPress` / `AXSetValue` / `AXShowMenu` (zero cursor hijack) whenever possible.
 /// 2. `CGEvent` (mouse, drag, scroll, keyboard, hold) with guaranteed modifier release in `defer`.
 public enum InputExecutor {
+    /// Magic user-data tag applied to every synthetic CGEvent posted by Glide so `GlobalInputMonitor`'s
+    /// physical mouse-move kill switch ignores Glide's own cursor moves and clicks.
+    public static let syntheticEventTag: Int64 = 0x474C_4944_4553_594E
+
     public struct Result: Sendable {
         public var ok: Bool
         public var message: String
@@ -112,6 +116,8 @@ public enum InputExecutor {
             let source = CGEventSource(stateID: .hidSystemState)
             let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true)
             let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false)
+            down?.setIntegerValueField(.eventSourceUserData, value: syntheticEventTag)
+            up?.setIntegerValueField(.eventSourceUserData, value: syntheticEventTag)
             defer { up?.post(tap: .cghidEventTap) }
             down?.post(tap: .cghidEventTap)
             try? await Task.sleep(for: .seconds(seconds))
@@ -125,6 +131,7 @@ public enum InputExecutor {
             guard let ev = CGEvent(scrollWheelEvent2Source: source, units: .line, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) else {
                 return finish(false, "Scroll event creation failed.", false)
             }
+            ev.setIntegerValueField(.eventSourceUserData, value: syntheticEventTag)
             ev.post(tap: .cghidEventTap)
             return finish(true, "Scrolled \(direction.rawValue) (\(amount)).", false)
 
@@ -176,6 +183,7 @@ public enum InputExecutor {
         guard let ev = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) else {
             return false
         }
+        ev.setIntegerValueField(.eventSourceUserData, value: syntheticEventTag)
         ev.post(tap: .cghidEventTap)
         return true
     }
@@ -193,6 +201,8 @@ public enum InputExecutor {
                   let up = CGEvent(mouseEventSource: src, mouseType: upType, mouseCursorPosition: pt, mouseButton: btn) else {
                 return false
             }
+            down.setIntegerValueField(.eventSourceUserData, value: syntheticEventTag)
+            up.setIntegerValueField(.eventSourceUserData, value: syntheticEventTag)
             down.setIntegerValueField(.mouseEventClickState, value: Int64(n))
             up.setIntegerValueField(.mouseEventClickState, value: Int64(n))
             down.post(tap: .cghidEventTap)
@@ -209,13 +219,18 @@ public enum InputExecutor {
               let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: endPt, mouseButton: .left) else {
             return false
         }
+        down.setIntegerValueField(.eventSourceUserData, value: syntheticEventTag)
+        up.setIntegerValueField(.eventSourceUserData, value: syntheticEventTag)
         defer { up.post(tap: .cghidEventTap) }
         down.post(tap: .cghidEventTap)
         let steps = 10
         for i in 1...steps {
             let t = Double(i) / Double(steps)
             let p = CGPoint(x: x1 + (x2 - x1) * t, y: y1 + (y2 - y1) * t)
-            CGEvent(mouseEventSource: src, mouseType: .leftMouseDragged, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap)
+            if let dragEv = CGEvent(mouseEventSource: src, mouseType: .leftMouseDragged, mouseCursorPosition: p, mouseButton: .left) {
+                dragEv.setIntegerValueField(.eventSourceUserData, value: syntheticEventTag)
+                dragEv.post(tap: .cghidEventTap)
+            }
             try? await Task.sleep(for: .milliseconds(12))
         }
         return true
@@ -233,6 +248,8 @@ public enum InputExecutor {
                   let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) else {
                 return false
             }
+            down.setIntegerValueField(.eventSourceUserData, value: syntheticEventTag)
+            up.setIntegerValueField(.eventSourceUserData, value: syntheticEventTag)
             down.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
             up.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
             down.post(tap: .cghidEventTap)
@@ -263,10 +280,13 @@ public enum InputExecutor {
               let up = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false) else {
             return false
         }
+        down.setIntegerValueField(.eventSourceUserData, value: syntheticEventTag)
+        up.setIntegerValueField(.eventSourceUserData, value: syntheticEventTag)
         down.flags = flags
         up.flags = flags
 
         let clear = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false)
+        clear?.setIntegerValueField(.eventSourceUserData, value: syntheticEventTag)
         clear?.flags = []
         defer {
             if let pid {

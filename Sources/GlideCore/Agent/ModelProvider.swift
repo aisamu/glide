@@ -106,7 +106,7 @@ public enum ProviderFactory {
         return (vendor, model)
     }
 
-    public static func make(spec: String, allowCloud: Bool) throws -> any ModelProvider {
+    public static func make(spec: String, allowCloud: Bool, config: GlideConfig? = nil) throws -> any ModelProvider {
         let (vendor, model) = parseSpec(spec)
         let provider: any ModelProvider
         switch vendor {
@@ -148,7 +148,29 @@ public enum ProviderFactory {
                 throw ProviderError.missingAPIKey("anthropic")
             }
             provider = AnthropicProvider(model: model.isEmpty ? "claude-haiku-5-5" : model, apiKey: key)
-        case "openai":
+        case "openai", "openai-responses":
+            guard let key = KeychainStore.resolveAPIKey(vendor: "openai") else {
+                throw ProviderError.missingAPIKey("openai")
+            }
+            let resolvedModel = model.isEmpty ? "gpt-5.4-mini" : model
+            let useResponses = vendor == "openai-responses" || (config?.openaiUseResponsesAPI ?? true)
+            if useResponses {
+                provider = OpenAIResponsesProvider(
+                    model: resolvedModel,
+                    apiKey: key,
+                    fastMode: config?.openaiFastMode ?? false,
+                    webSocketMode: config?.openaiWebSocketMode ?? false
+                )
+            } else {
+                provider = OpenAICompatibleProvider(
+                    vendor: "openai",
+                    model: resolvedModel,
+                    baseURL: "https://api.openai.com/v1",
+                    apiKey: key,
+                    isCloud: true
+                )
+            }
+        case "openai-chat":
             guard let key = KeychainStore.resolveAPIKey(vendor: "openai") else {
                 throw ProviderError.missingAPIKey("openai")
             }

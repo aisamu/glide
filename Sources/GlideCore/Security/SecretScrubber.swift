@@ -34,8 +34,10 @@ public enum SecretScrubber {
         Rule(#"\b(?:whsec|xi)_[A-Za-z0-9]{20,}"#),
         // GitHub tokens.
         Rule(#"\bgh[pousr]_[A-Za-z0-9]{24,}|\bgithub_pat_[A-Za-z0-9_]{20,}"#),
-        // GitLab, npm, HuggingFace, Groq, xAI, Together, Vercel.
-        Rule(#"\bglpat-[A-Za-z0-9_\-]{20,}|\bnpm_[A-Za-z0-9]{30,}\b|\bhf_[A-Za-z0-9]{24,}|\bgsk_[A-Za-z0-9]{20,}|\bxai-[A-Za-z0-9]{20,}|\btgp_v1_[A-Za-z0-9_\-]{20,}"#),
+        // GitLab, npm, HuggingFace, Groq, xAI, Together, Vercel, PyPI.
+        Rule(#"\bglpat-[A-Za-z0-9_\-]{20,}|\bnpm_[A-Za-z0-9]{30,}\b|\bhf_[A-Za-z0-9]{24,}|\bgsk_[A-Za-z0-9]{20,}|\bxai-[A-Za-z0-9]{20,}|\btgp_v1_[A-Za-z0-9_\-]{20,}|\bpypi-[A-Za-z0-9_\-]{20,}|\bvck_[A-Za-z0-9_\-]{20,}"#),
+        // US Social Security Numbers.
+        Rule(#"\b\d{3}-\d{2}-\d{4}\b"#),
         // AWS access key IDs.
         Rule(#"\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b"#),
         // Slack tokens & webhooks.
@@ -69,7 +71,134 @@ public enum SecretScrubber {
         "TR": 26, "UA": 29,
     ]
 
+    /// Zero-false-negative O(n) UTF-8 ASCII byte-signature prefilter (~50 ns) inspired by Benson's PrivacyRedactor.
+    /// Returns `false` for normal UI strings that cannot match any secret rule, URL credential, Luhn card, or IBAN.
+    public static func mightContainSecretFast(_ text: String) -> Bool {
+        var copy = text
+        copy.makeContiguousUTF8()
+        return copy.utf8.withContiguousStorageIfAvailable { bytes -> Bool in
+            let len = bytes.count
+            guard len >= 8 else { return false }
+
+            var digitCount = 0
+            var hasDash = false
+            var hasIBANPrefix = false
+
+            @inline(__always)
+            func matchASCII(_ offset: Int, _ lit: StaticString) -> Bool {
+                let patLen = lit.utf8CodeUnitCount
+                guard offset + patLen <= len else { return false }
+                return lit.withUTF8Buffer { pat in
+                    for j in 0..<patLen {
+                        if bytes[offset + j] != pat[j] { return false }
+                    }
+                    return true
+                }
+            }
+
+            @inline(__always)
+            func matchCaseInsensitiveASCII(_ offset: Int, _ lowerLit: StaticString) -> Bool {
+                let patLen = lowerLit.utf8CodeUnitCount
+                guard offset + patLen <= len else { return false }
+                return lowerLit.withUTF8Buffer { pat in
+                    for j in 0..<patLen {
+                        var b = bytes[offset + j]
+                        if b >= 0x41 && b <= 0x5A { b &+= 32 }
+                        if b != pat[j] { return false }
+                    }
+                    return true
+                }
+            }
+
+            @inline(__always)
+            func isWhitespace(_ b: UInt8) -> Bool {
+                b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D || b == 0x0B || b == 0x0C
+            }
+
+            var i = 0
+            while i < len {
+                let b = bytes[i]
+                if b == 0x3A || b == 0x3D || b == 0x5F { // ':', '=', '_'
+                    return true
+                }
+                if b >= 0x30 && b <= 0x39 { // '0'...'9'
+                    digitCount += 1
+                    if digitCount >= 13 { return true }
+                } else if b == 0x2D { // '-'
+                    hasDash = true
+                    if matchASCII(i, "-----BEGIN ") { return true }
+                    // CLI flags: `-password `, `--token `, etc.
+                    if i + 2 < len {
+                        let next = bytes[i + 1]
+                        if next == 0x2D { // "--"
+                            let c = bytes[i + 2] | 0x20
+                            if c == 0x70 || c == 0x74 || c == 0x73 || c == 0x61 { return true }
+                        } else {
+                            let c = next | 0x20
+                            if c == 0x70 || c == 0x74 || c == 0x73 || c == 0x61 { return true }
+                        }
+                    }
+                } else if b >= 0x41 && b <= 0x5A { // 'A'...'Z'
+                    if !hasIBANPrefix && len >= 15 && i + 3 < len {
+                        let b1 = bytes[i + 1], b2 = bytes[i + 2], b3 = bytes[i + 3]
+                        if b1 >= 0x41 && b1 <= 0x5A && b2 >= 0x30 && b2 <= 0x39 && b3 >= 0x30 && b3 <= 0x39 {
+                            hasIBANPrefix = true
+                        }
+                    }
+                    switch b {
+                    case 0x41: // 'A'
+                        if matchASCII(i, "AIza") || matchASCII(i, "AKIA") || matchASCII(i, "ASIA")
+                            || matchASCII(i, "ABIA") || matchASCII(i, "ACCA") {
+                            return true
+                        }
+                    case 0x42: // 'B' -> Bearer / Basic
+                        if (matchCaseInsensitiveASCII(i, "bearer") && i + 6 < len && isWhitespace(bytes[i + 6]))
+                            || (matchCaseInsensitiveASCII(i, "basic") && i + 5 < len && isWhitespace(bytes[i + 5])) {
+                            return true
+                        }
+                    case 0x47: // 'G' -> GOCSPX-
+                        if matchASCII(i, "GOCSPX-") { return true }
+                    default:
+                        break
+                    }
+                } else {
+                    switch b {
+                    case 0x62: // 'b' -> bearer / basic
+                        if (matchCaseInsensitiveASCII(i, "bearer") && i + 6 < len && isWhitespace(bytes[i + 6]))
+                            || (matchCaseInsensitiveASCII(i, "basic") && i + 5 < len && isWhitespace(bytes[i + 5])) {
+                            return true
+                        }
+                    case 0x73: // 's' -> sk-
+                        if matchASCII(i, "sk-") { return true }
+                    case 0x67: // 'g' -> glpat-
+                        if matchASCII(i, "glpat-") { return true }
+                    case 0x78: // 'x' -> xai-, xox, xapp-
+                        if matchASCII(i, "xai-") || matchASCII(i, "xox") || matchASCII(i, "xapp-") { return true }
+                    case 0x70: // 'p' -> pypi-
+                        if matchASCII(i, "pypi-") { return true }
+                    case 0x65: // 'e' -> eyJ
+                        if matchASCII(i, "eyJ") { return true }
+                    case 0x79: // 'y' -> ya29.
+                        if matchASCII(i, "ya29.") { return true }
+                    case 0x68: // 'h' -> hooks.slack.com/
+                        if matchASCII(i, "hooks.slack.com/") { return true }
+                    default:
+                        break
+                    }
+                }
+                i += 1
+            }
+
+            if hasIBANPrefix { return true }
+            if hasDash && digitCount >= 9 { return true }
+            return false
+        } ?? true
+    }
+
     public static func scrub(_ input: String, extraSecrets: [String] = []) -> String {
+        if extraSecrets.isEmpty && !mightContainSecretFast(input) {
+            return input
+        }
         let head: String
         let tail: String
         if input.count > maxScanLength {
@@ -97,7 +226,48 @@ public enum SecretScrubber {
 
     /// Returns true if `input` contains any secret pattern that `scrub` would mask.
     public static func containsSecret(_ input: String) -> Bool {
-        scrub(input) != input
+        guard mightContainSecretFast(input) else { return false }
+        return scrub(input) != input
+    }
+
+    /// Returns true if `raw` or up to 3 iterative percent-decoded forms contain a detected secret.
+    public static func containsSecretRawOrDecoded(_ raw: String) -> Bool {
+        guard !raw.isEmpty else { return false }
+        if containsSecret(raw) { return true }
+        var current = raw
+        for _ in 0..<3 {
+            let decoded = current.removingPercentEncoding ?? lenientPercentDecode(current)
+            guard decoded != current else { break }
+            if containsSecret(decoded) { return true }
+            current = decoded
+        }
+        return false
+    }
+
+    private static func lenientPercentDecode(_ raw: String) -> String {
+        let bytes = Array(raw.utf8)
+        var out: [UInt8] = []
+        out.reserveCapacity(bytes.count)
+        func hexNibble(_ b: UInt8) -> UInt8? {
+            switch b {
+            case 0x30...0x39: return b - 0x30
+            case 0x41...0x46: return b - 0x41 + 10
+            case 0x61...0x66: return b - 0x61 + 10
+            default: return nil
+            }
+        }
+        var i = 0
+        while i < bytes.count {
+            if bytes[i] == 0x25, i + 2 < bytes.count,
+               let hi = hexNibble(bytes[i + 1]), let lo = hexNibble(bytes[i + 2]) {
+                out.append((hi << 4) | lo)
+                i += 3
+            } else {
+                out.append(bytes[i])
+                i += 1
+            }
+        }
+        return String(decoding: out, as: UTF8.self)
     }
 
     /// Masks `scheme://user:pass@host` while preserving paths like `https://medium.com/@user`.

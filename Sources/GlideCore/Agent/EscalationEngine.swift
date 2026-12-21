@@ -136,6 +136,72 @@ public actor EscalationEngine {
             Task { [overlaySink] in await overlaySink?.setStatus(title: "", active: false) }
         }
 
+        // --- TIER 0 (special): Multi-step Undo/Rewind & Zero-Token Local Screen Watchers ---
+        if !practiceMode {
+            let cleanDirect = await router.stripPoliteness(rawRequest)
+            if ActionJournal.isRewindCommand(cleanDirect) {
+                let msg = await ActionJournal.shared.rewindLastTask()
+                return finalize(
+                    request: rawRequest, tier: .localGrammar, mode: mode, summary: msg,
+                    steps: [AgentStepResult(tier: .localGrammar, command: "undo", message: msg, ok: true, latencyMs: elapsedMs(start))],
+                    annotations: [], inTok: 0, outTok: 0, sentImage: false, start: start
+                )
+            }
+            if LocalWatcherManager.isCancelWatchersCommand(cleanDirect) {
+                await MainActor.run { LocalWatcherManager.shared.cancelAll() }
+                let msg = "Cancelled active screen watchers."
+                return finalize(
+                    request: rawRequest, tier: .localGrammar, mode: mode, summary: msg,
+                    steps: [AgentStepResult(tier: .localGrammar, command: "watch cancel", message: msg, ok: true, latencyMs: elapsedMs(start))],
+                    annotations: [], inTok: 0, outTok: 0, sentImage: false, start: start
+                )
+            }
+            if let watchSpec = LocalWatcherManager.parseWatchCommand(cleanDirect) {
+                if let followUp = watchSpec.followUpCommand,
+                   SafetyGate.matchesHardBlockedCredential(followUp) || SecretScrubber.containsSecret(followUp) {
+                    let msg = "Blocked screen watcher referencing sensitive or credential content."
+                    return finalize(
+                        request: rawRequest, tier: .localGrammar, mode: mode, summary: msg,
+                        steps: [AgentStepResult(tier: .localGrammar, command: "watch", message: msg, ok: false, latencyMs: elapsedMs(start))],
+                        annotations: [], inTok: 0, outTok: 0, sentImage: false, start: start
+                    )
+                }
+                let overlayRef = overlaySink
+                await MainActor.run {
+                    LocalWatcherManager.shared.startWatcher(
+                        watchSpec,
+                        config: config,
+                        onAlert: { alertMsg in
+                            Task { await overlayRef?.setStatus(title: alertMsg, active: false) }
+                        },
+                        onTriggeredCommand: { followUp in
+                            Task { [weak self] in
+                                _ = await self?.run(request: followUp)
+                            }
+                        }
+                    )
+                }
+                let msg = "Watching ($0 local): \(watchSpec.label)"
+                return finalize(
+                    request: rawRequest, tier: .localGrammar, mode: mode, summary: msg,
+                    steps: [AgentStepResult(tier: .localGrammar, command: "watch", message: msg, ok: true, latencyMs: elapsedMs(start))],
+                    annotations: [], inTok: 0, outTok: 0, sentImage: false, start: start
+                )
+            }
+
+            let priorApp = AccessibilityReader.frontmostApp()
+            let priorBid = priorApp?.bundleIdentifier
+            let priorName = priorApp?.localizedName
+            await MainActor.run {
+                ActionJournal.shared.beginTask(command: rawRequest, priorFrontmostBundleID: priorBid, priorFrontmostName: priorName)
+            }
+        }
+        defer {
+            if !practiceMode {
+                Task { @MainActor in _ = ActionJournal.shared.finishTask() }
+            }
+        }
+
         var steps: [AgentStepResult] = []
         var annotations: [GuideAnnotation] = []
         var totalIn = 0
@@ -185,7 +251,7 @@ public actor EscalationEngine {
                         // Ambiguous AX ties (2-8 candidates): disambiguate in 1 single forward pass (1 token).
                         let candidateEls = Array(([top] + ties).prefix(8).map(\.element))
                         let deciderSpec = config.deciderProvider ?? config.provider
-                        let decider = try? ProviderFactory.make(spec: deciderSpec, allowCloud: config.allowCloud)
+                        let decider = try? ProviderFactory.make(spec: deciderSpec, allowCloud: config.allowCloud, config: config)
                         let choice = await DecisionEngine.pick(
                             question: "Which control matches '\(rawRequest)'?",
                             candidates: candidateEls.map { $0.compactLine() },
@@ -226,7 +292,11 @@ public actor EscalationEngine {
                         lastSnapshot = snap
                         highestTier = max(highestTier, .visionOCR)
                         let (ocrMatch, _) = AccessibilityReader.match(query: label, in: ocrObs.snapshot.elements)
-                        if ocrMatch == nil {
+                        if let exactHit = await perception.findOCRText(label, config: config) {
+                            if case .clickLabel = cmd {
+                                resolvedCommands[idx] = .clickPoint(x: exactHit.frame.midX, y: exactHit.frame.midY)
+                            }
+                        } else if ocrMatch == nil {
                             allResolved = false
                         }
                     } else {
@@ -309,7 +379,7 @@ public actor EscalationEngine {
         let providerSpec = providerOverride ?? config.provider
         let provider: any ModelProvider
         do {
-            provider = try ProviderFactory.make(spec: providerSpec, allowCloud: config.allowCloud)
+            provider = try ProviderFactory.make(spec: providerSpec, allowCloud: config.allowCloud, config: config)
         } catch {
             return finalize(
                 request: rawRequest, tier: .textPlanner, mode: mode,
@@ -344,8 +414,15 @@ public actor EscalationEngine {
             }
             lastSnapshot = obsSnap
 
-            let digest = obsSnap.deltaDigest(from: prevSnapForDelta)
+            let rawDigest = obsSnap.deltaDigest(from: prevSnapForDelta)
+            let digest = provider.isCloud ? SecretScrubber.scrub(rawDigest) : rawDigest
             prevSnapForDelta = obsSnap
+
+            // Mark session web-tainted when observing browser content so SafetyGate enforces strict escalation checks.
+            let appLow = obsSnap.appName.lowercased()
+            if ["safari", "google chrome", "chrome", "brave browser", "arc", "firefox", "microsoft edge", "orion", "vivaldi", "opera", "zen"].contains(appLow) {
+                await safety.markWebTainted()
+            }
 
             let appNotes = await store.loadAppNotes(for: obsSnap.appName)
             let prefs = await store.loadPreferences()
@@ -359,7 +436,10 @@ public actor EscalationEngine {
                let memHint = await store.memory.hint(for: rawRequest, appName: obsSnap.appName) {
                 promptParts.append(memHint)
             }
-            if !runningSummary.isEmpty { promptParts.append("SO FAR: \(runningSummary)") }
+            if !runningSummary.isEmpty {
+                let safeSummary = provider.isCloud ? SecretScrubber.scrub(runningSummary) : runningSummary
+                promptParts.append("SO FAR: \(safeSummary)")
+            }
             if mode == .guide { promptParts.append("MODE: guide (ONLY emit `guide`, `say`, or `done` commands)") }
             promptParts.append("GOAL: \(rawRequest)")
             promptParts.append("SCREEN:\n\(digest)")
@@ -491,11 +571,11 @@ public actor EscalationEngine {
         let start = CFAbsoluteTimeGetCurrent()
         let config = await store.loadConfig()
         let obs = await perception.observe(config: config, includeOCR: true, includeImage: forceVision, forceFullImage: forceVision)
-        let digest = obs.snapshot.compactDigest(maxElements: 120)
+        let digest = SecretScrubber.scrub(obs.snapshot.compactDigest(maxElements: 120))
         let spec = providerOverride ?? config.provider
 
         do {
-            let provider = try ProviderFactory.make(spec: spec, allowCloud: config.allowCloud)
+            let provider = try ProviderFactory.make(spec: spec, allowCloud: config.allowCloud, config: config)
             let req = ModelRequest(
                 systemPrompt: GlidePrompts.askSystem,
                 userPrompt: "QUESTION: \(question)\n\nSCREEN:\n\(digest)",
@@ -548,13 +628,20 @@ public actor EscalationEngine {
         )
     }
 
-    /// Runs a single pre-approved DSL command directly (used by Raycast "Allow Once" / AI tools).
-    public func approveAndExecute(dslLine: String, modeOverride: DelegationMode? = nil) async -> AgentStepResult {
+    /// Runs a single pre-approved DSL command directly (used by Raycast "Allow Once" / Overlay).
+    public func approveAndExecute(
+        dslLine: String,
+        modeOverride: DelegationMode? = nil,
+        allowForSession: Bool = false
+    ) async -> AgentStepResult {
         guard let cmd = ActionCommand.parse(line: dslLine) else {
             return AgentStepResult(tier: .localGrammar, command: dslLine, message: "Invalid DSL command.", ok: false)
         }
         let config = await store.loadConfig()
         await safety.recordApproval()
+        if allowForSession {
+            _ = await safety.allowLastPendingForSession()
+        }
         let snap: ScreenSnapshot
         if let existing = lastSnapshot {
             snap = existing
@@ -612,7 +699,12 @@ public actor EscalationEngine {
             break
         }
 
-        let decision = await safety.evaluate(command: cmd, mode: mode, snapshot: snapshot)
+        let decision = await safety.evaluate(
+            command: cmd,
+            mode: mode,
+            snapshot: snapshot,
+            excludedBundleIDs: config.excludedBundleIDs
+        )
         switch decision {
         case .deny(let reason):
             return AgentStepResult(tier: tier, command: cmd.dslLine, message: reason, ok: false, latencyMs: elapsedMs(start))
@@ -631,7 +723,22 @@ public actor EscalationEngine {
                 let msg = await practice.apply(cmd)
                 return AgentStepResult(tier: tier, command: cmd.dslLine, message: msg, ok: true, usedBackgroundAX: true, latencyMs: elapsedMs(start))
             }
+            if case .openURL(let urlStr) = cmd {
+                let host = URL(string: urlStr.contains("://") ? urlStr : "https://\(urlStr)")?.host
+                await safety.markWebTainted(host: host)
+            }
             let res = await InputExecutor.execute(cmd, mode: mode, snapshot: snapshot)
+            if res.ok {
+                let targetBid = snapshot?.bundleIdentifier
+                switch cmd {
+                case .openURL(let urlStr):
+                    await MainActor.run { ActionJournal.shared.record(.openedURL(url: urlStr)) }
+                case .type(let txt):
+                    await MainActor.run { ActionJournal.shared.record(.typedText(charCount: txt.count, bundleID: targetBid)) }
+                default:
+                    break
+                }
+            }
             return AgentStepResult(tier: tier, command: cmd.dslLine, message: res.message, ok: res.ok, usedBackgroundAX: res.usedBackgroundAX, latencyMs: res.dispatchMs)
         }
     }

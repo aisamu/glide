@@ -48,7 +48,8 @@ public struct ScreenSnapshot: Codable, Sendable {
     /// Formats a full compact digest (zero pixels, ~150-450 tokens).
     public func compactDigest(maxElements: Int = 90) -> String {
         var lines: [String] = []
-        let titlePart = windowTitle.isEmpty ? "" : " — \"\(windowTitle.prefix(80))\""
+        let cleanTitle = SecretScrubber.scrub(windowTitle)
+        let titlePart = cleanTitle.isEmpty ? "" : " — \"\(cleanTitle.prefix(80))\""
         lines.append("APP: \(appName)\(titlePart) | \(Int(displayBounds.width))x\(Int(displayBounds.height))")
         if focusedIsSecure {
             lines.append("NOTE: focused field is a password/secure field (never type passwords)")

@@ -66,17 +66,18 @@ public struct GlideConfig: Codable, Sendable {
     public var remoteAllowedUsers: [String]
     public var remoteDefaultTier: String
     public var remoteKeepAwake: Bool
+    // Opt-in local voice upgrades (all OFF by default; zero silent downloads & zero RAM when disabled).
+    public var useSileroVAD: Bool
+    public var useNeuralAEC: Bool
+    public var useSmartTurn: Bool
+    public var useVoiceID: Bool
+    // Safety & provider options.
+    public var mouseMoveKillSwitch: Bool
+    public var openaiUseResponsesAPI: Bool
+    public var openaiFastMode: Bool
+    public var openaiWebSocketMode: Bool
 
-    public static let defaultExcludedBundleIDs: [String] = [
-        "dev.glide.Glide",
-        "com.1password.1password",
-        "com.agilebits.onepassword7",
-        "com.bitwarden.desktop",
-        "com.apple.Passwords",
-        "com.apple.keychainaccess",
-        "com.dashlane.Dashlane",
-        "org.keepassxc.keepassxc",
-    ]
+    public static let defaultExcludedBundleIDs: [String] = PrivacyPolicy.defaultExcludedBundleIDs
 
     public static func defaultSocketPath() -> String {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
@@ -118,7 +119,15 @@ public struct GlideConfig: Codable, Sendable {
             remotePort: 7842,
             remoteAllowedUsers: [],
             remoteDefaultTier: "tiles",
-            remoteKeepAwake: false
+            remoteKeepAwake: false,
+            useSileroVAD: false,
+            useNeuralAEC: false,
+            useSmartTurn: false,
+            useVoiceID: false,
+            mouseMoveKillSwitch: true,
+            openaiUseResponsesAPI: true,
+            openaiFastMode: false,
+            openaiWebSocketMode: false
         )
     }
 
@@ -173,7 +182,15 @@ public struct GlideConfig: Codable, Sendable {
         remotePort: Int = 7842,
         remoteAllowedUsers: [String] = [],
         remoteDefaultTier: String = "tiles",
-        remoteKeepAwake: Bool = false
+        remoteKeepAwake: Bool = false,
+        useSileroVAD: Bool = false,
+        useNeuralAEC: Bool = false,
+        useSmartTurn: Bool = false,
+        useVoiceID: Bool = false,
+        mouseMoveKillSwitch: Bool = true,
+        openaiUseResponsesAPI: Bool = true,
+        openaiFastMode: Bool = false,
+        openaiWebSocketMode: Bool = false
     ) {
         self.provider = provider
         self.deciderProvider = deciderProvider
@@ -208,6 +225,14 @@ public struct GlideConfig: Codable, Sendable {
         self.remoteAllowedUsers = remoteAllowedUsers
         self.remoteDefaultTier = remoteDefaultTier
         self.remoteKeepAwake = remoteKeepAwake
+        self.useSileroVAD = useSileroVAD
+        self.useNeuralAEC = useNeuralAEC
+        self.useSmartTurn = useSmartTurn
+        self.useVoiceID = useVoiceID
+        self.mouseMoveKillSwitch = mouseMoveKillSwitch
+        self.openaiUseResponsesAPI = openaiUseResponsesAPI
+        self.openaiFastMode = openaiFastMode
+        self.openaiWebSocketMode = openaiWebSocketMode
     }
 
     public init(from decoder: Decoder) throws {
@@ -246,6 +271,14 @@ public struct GlideConfig: Codable, Sendable {
         self.remoteAllowedUsers = (try? c.decode([String].self, forKey: .remoteAllowedUsers)) ?? d.remoteAllowedUsers
         self.remoteDefaultTier = (try? c.decode(String.self, forKey: .remoteDefaultTier)) ?? d.remoteDefaultTier
         self.remoteKeepAwake = (try? c.decode(Bool.self, forKey: .remoteKeepAwake)) ?? d.remoteKeepAwake
+        self.useSileroVAD = (try? c.decode(Bool.self, forKey: .useSileroVAD)) ?? d.useSileroVAD
+        self.useNeuralAEC = (try? c.decode(Bool.self, forKey: .useNeuralAEC)) ?? d.useNeuralAEC
+        self.useSmartTurn = (try? c.decode(Bool.self, forKey: .useSmartTurn)) ?? d.useSmartTurn
+        self.useVoiceID = (try? c.decode(Bool.self, forKey: .useVoiceID)) ?? d.useVoiceID
+        self.mouseMoveKillSwitch = (try? c.decode(Bool.self, forKey: .mouseMoveKillSwitch)) ?? d.mouseMoveKillSwitch
+        self.openaiUseResponsesAPI = (try? c.decode(Bool.self, forKey: .openaiUseResponsesAPI)) ?? d.openaiUseResponsesAPI
+        self.openaiFastMode = (try? c.decode(Bool.self, forKey: .openaiFastMode)) ?? d.openaiFastMode
+        self.openaiWebSocketMode = (try? c.decode(Bool.self, forKey: .openaiWebSocketMode)) ?? d.openaiWebSocketMode
     }
 }
 

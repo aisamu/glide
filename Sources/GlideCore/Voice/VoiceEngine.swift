@@ -51,6 +51,7 @@ public final class VoiceEngine: NSObject {
     public var onPartialTranscript: ((String) -> Void)?
     public var onEarlyTranscript: ((String) -> Void)?
     public var onFinalTranscript: ((String) -> Void)?
+    public var onSpeakerRejected: ((Float) -> Void)?
     public var onStateChange: ((Bool) -> Void)?
     public var onAudioLevel: ((Float) -> Void)?
 
@@ -74,6 +75,11 @@ public final class VoiceEngine: NSObject {
     private var activeModel: FluidSTTModel = .ultra
     private var activeLanguage = Locale.current.identifier
     private var loopbackURL: String?
+    private var useSileroVAD = false
+    private var useNeuralAEC = false
+    private var useSmartTurn = false
+    private var useVoiceID = false
+    private var smartTurnTask: Task<Void, Never>?
     public private(set) var isListening = false
 
     private static let trailingFillers: Set<String> = ["and", "or", "but", "um", "uh", "like", "to", "the", "a", "in", "on", "for"]
@@ -86,6 +92,14 @@ public final class VoiceEngine: NSObject {
     public func start(config: GlideConfig, pushToTalk: Bool = false) throws {
         self.activeVoiceMode = config.voiceMode
         self.earlyStartEnabled = config.earlyStart
+        self.useSileroVAD = config.useSileroVAD
+        self.useNeuralAEC = config.useNeuralAEC
+        self.useSmartTurn = config.useSmartTurn
+        self.useVoiceID = config.useVoiceID
+        SileroVADController.shared.setEnabled(config.useSileroVAD)
+        SpeechEnhancerController.shared.setEnabled(config.useNeuralAEC)
+        SmartTurnController.shared.setEnabled(config.useSmartTurn)
+        SpeakerVerifierController.shared.setEnabled(config.useVoiceID)
         try start(
             engine: config.sttEngine,
             model: FluidSTTModel(rawValue: config.sttModel) ?? .ultra,
@@ -114,6 +128,8 @@ public final class VoiceEngine: NSObject {
         self.lastPredecodedCount = 0
         self.reuseContext = (activeEngine == "fluidaudio") ? BatchWindowReuseContext(maximumEntries: 8) : nil
         collector.clear()
+        if useSileroVAD { SileroVADController.shared.resetStreamState() }
+        if useSmartTurn { SmartTurnController.shared.resetAudioBuffer() }
 
         // Speculatively warm the frontmost AX tree while the user is still speaking (~0 ms perception on commit).
         AXLiveCache.shared.warmFrontmost()
@@ -165,7 +181,10 @@ public final class VoiceEngine: NSObject {
         let converter = AVAudioConverter(from: inputFormat, to: targetFormat)
         let collectorRef = collector
         let reqBox = SpeechRequestBox(req)
-        let usePCM = (activeEngine != "apple")
+        let usePCM = (activeEngine != "apple") || useSileroVAD || useSmartTurn || useVoiceID || useNeuralAEC
+        let sileroEnabled = useSileroVAD
+        let aecEnabled = useNeuralAEC
+        let smartTurnEnabled = useSmartTurn
 
         inputNode.removeTap(onBus: 0)
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { [weak self] buffer, _ in
@@ -198,13 +217,31 @@ public final class VoiceEngine: NSObject {
                     if let outCh = outBuf.floatChannelData?[0], outBuf.frameLength > 0 {
                         let count = Int(outBuf.frameLength)
                         let arr = Array(UnsafeBufferPointer(start: outCh, count: count))
-                        collectorRef.append(arr)
+                        let sink: @Sendable ([Float]) -> Void = { processed in
+                            collectorRef.append(processed)
+                            if sileroEnabled {
+                                SileroVADController.shared.pushAudioFloat16k(processed)
+                            }
+                            if smartTurnEnabled {
+                                SmartTurnController.shared.pushAudioFloat16k(processed)
+                            }
+                        }
+                        if aecEnabled {
+                            SpeechEnhancerController.shared.enqueueAndEnhance(arr, onOutput: sink)
+                        } else {
+                            sink(arr)
+                        }
                     }
                 }
             }
 
             let level = min(1.0, rms * 10.0)
-            let isVoice = rms >= Self.speechRMSThreshold
+            let sileroSnap = sileroEnabled ? SileroVADController.shared.latestSnapshot : nil
+            let isVoice: Bool = if let snap = sileroSnap, snap.isReady {
+                snap.isVoiceActive
+            } else {
+                rms >= Self.speechRMSThreshold
+            }
             Task { @MainActor in
                 guard let self, self.isListening else { return }
                 self.onAudioLevel?(level)
@@ -228,6 +265,8 @@ public final class VoiceEngine: NSObject {
         predecodeTimer = nil
         earlyStartTimer?.invalidate()
         earlyStartTimer = nil
+        smartTurnTask?.cancel()
+        smartTurnTask = nil
         if audioEngine.isRunning {
             audioEngine.stop()
         }
@@ -239,7 +278,8 @@ public final class VoiceEngine: NSObject {
 
         let samples = collector.drain()
         let partialFallback = latestPartial.trimmingCharacters(in: .whitespacesAndNewlines)
-        let didHearSpeech = heardSpeech || pushToTalkMode
+        let wasPTT = pushToTalkMode
+        let didHearSpeech = heardSpeech || wasPTT
         let reuse = reuseContext
         reuseContext = nil
         latestPartial = ""
@@ -250,14 +290,52 @@ public final class VoiceEngine: NSObject {
 
         guard commit else { return }
 
+        let voiceIDEnabled = useVoiceID
+        let deliverFinal: @MainActor (String) -> Void = { [weak self] text in
+            guard let self, !text.isEmpty else { return }
+            guard voiceIDEnabled, samples.count >= 8_000 else {
+                self.onFinalTranscript?(text)
+                return
+            }
+            let durationSec = Double(samples.count) / 16_000.0
+            let low = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let isStopOrScroll = low == "stop" || low == "cancel" || low == "abort"
+                || low.hasPrefix("scroll ") || low == "again"
+            let deviceID = SpeakerVerifierController.currentDefaultInputDeviceUID()
+            if wasPTT {
+                Task { @MainActor in
+                    await SpeakerVerifierController.shared.adaptFromVerifiedUtterance(float16k: samples, deviceID: deviceID)
+                }
+                self.onFinalTranscript?(text)
+                return
+            }
+            guard SpeakerVerifierController.shouldEnforce(
+                speechDurationSeconds: durationSec,
+                isPTT: false,
+                isManual: false,
+                isStopOrScroll: isStopOrScroll
+            ) else {
+                self.onFinalTranscript?(text)
+                return
+            }
+            Task { @MainActor in
+                let verdict = await SpeakerVerifierController.shared.verify(float16k: samples, deviceID: deviceID)
+                if verdict.accepted {
+                    self.onFinalTranscript?(text)
+                } else if let score = verdict.score {
+                    self.onSpeakerRejected?(score)
+                }
+            }
+        }
+
         if activeEngine == "fluidaudio" && samples.count >= 1600 && didHearSpeech {
             let model = activeModel
             onPartialTranscript?(partialFallback.isEmpty ? "Transcribing on Neural Engine…" : partialFallback)
             Task {
                 if let res = try? await FluidAudioSTT.shared.transcribe(samples16k: samples, model: model, reuse: reuse), !res.text.isEmpty {
-                    await MainActor.run { self.onFinalTranscript?(res.text) }
+                    await MainActor.run { deliverFinal(res.text) }
                 } else if !partialFallback.isEmpty {
-                    await MainActor.run { self.onFinalTranscript?(partialFallback) }
+                    await MainActor.run { deliverFinal(partialFallback) }
                 }
             }
             return
@@ -267,16 +345,16 @@ public final class VoiceEngine: NSObject {
             let lang = activeLanguage
             Task {
                 if let res = try? await LoopbackHTTPSTT.transcribe(samples16k: samples, baseURL: url, language: lang), !res.text.isEmpty {
-                    await MainActor.run { self.onFinalTranscript?(res.text) }
+                    await MainActor.run { deliverFinal(res.text) }
                 } else if !partialFallback.isEmpty {
-                    await MainActor.run { self.onFinalTranscript?(partialFallback) }
+                    await MainActor.run { deliverFinal(partialFallback) }
                 }
             }
             return
         }
 
         if !partialFallback.isEmpty {
-            onFinalTranscript?(partialFallback)
+            deliverFinal(partialFallback)
         }
     }
 
@@ -313,6 +391,24 @@ public final class VoiceEngine: NSObject {
         }
         silenceTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
             Task { @MainActor in self?.commitFinal() }
+        }
+
+        // Optional CoreML Smart Turn v3.2 prosodic refinement: shortens wait on clear completion,
+        // extends wait gracefully when the user pauses mid-thought.
+        if useSmartTurn && SmartTurnController.shared.isReadyForInference {
+            smartTurnTask?.cancel()
+            let baseMs = delay * 1000.0
+            smartTurnTask = Task { @MainActor [weak self] in
+                guard let prob = await SmartTurnController.shared.predictEndOfTurn(),
+                      !Task.isCancelled,
+                      let self, self.isListening else { return }
+                let adjustedSec = SmartTurnController.adjustedSilenceMs(baseMs: baseMs, probability: prob) / 1000.0
+                guard abs(adjustedSec - delay) >= 0.08 else { return }
+                self.silenceTimer?.invalidate()
+                self.silenceTimer = Timer.scheduledTimer(withTimeInterval: adjustedSec, repeats: false) { [weak self] _ in
+                    Task { @MainActor in self?.commitFinal() }
+                }
+            }
         }
     }
 
