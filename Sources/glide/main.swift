@@ -204,6 +204,87 @@ struct GlideCLI {
             if jsonMode { printJSON(res); return }
             print(res.message)
 
+        case "undo", "rewind":
+            let cfg = await store.loadConfig()
+            if let resp = DaemonClient.send(DaemonRequest(method: "undo"), socketPath: cfg.socketPath),
+               resp.ok, case .object(let d) = resp.result, let msg = d["message"]?.stringValue {
+                print(msg)
+                return
+            }
+            let msg = await ActionJournal.shared.rewindLastTask()
+            print(msg)
+
+        case "watch":
+            let text = filtered.joined(separator: " ")
+            let cfg = await store.loadConfig()
+            if text.isEmpty || text.lowercased() == "cancel" || text.lowercased() == "stop" {
+                _ = DaemonClient.send(DaemonRequest(method: "watchers.cancel"), socketPath: cfg.socketPath)
+                await MainActor.run { LocalWatcherManager.shared.cancelAll() }
+                print("Cancelled active screen watchers.")
+                return
+            }
+            if let resp = DaemonClient.send(DaemonRequest(method: "watch", params: ["text": .string(text)]), socketPath: cfg.socketPath),
+               resp.ok, case .object(let d) = resp.result, let summary = d["summary"]?.stringValue {
+                print(summary)
+                return
+            }
+            print("Hint: start GlideApp (`open /Applications/Glide.app`) or `glide serve` to run background watchers.")
+
+        case "voice-setup":
+            let feature = (filtered.first ?? "").lowercased()
+            var cfg = await store.loadConfig()
+            switch feature {
+            case "silero", "vad":
+                print("Downloading Silero CoreML VAD (~2 MB)...")
+                let ok = await SileroVADController.shared.downloadAndLoad()
+                if ok {
+                    cfg.useSileroVAD = true
+                    try? await store.saveConfig(cfg)
+                    print("Silero VAD ready and enabled in config.")
+                } else {
+                    fputs("Failed to download Silero VAD.\n", stderr); exit(1)
+                }
+            case "aec", "localvqe":
+                print("Downloading LocalVQE echo cancellation model (~19 MB)...")
+                let ok = await SpeechEnhancerController.shared.downloadModelIfNeeded { print("  \($0)") }
+                if ok {
+                    cfg.useNeuralAEC = true
+                    try? await store.saveConfig(cfg)
+                    print("LocalVQE neural AEC ready and enabled in config.")
+                } else {
+                    fputs("Failed to download LocalVQE.\n", stderr); exit(1)
+                }
+            case "smart-turn", "smartturn":
+                print("Downloading Smart Turn v3.2 CoreML (~16 MB, SHA-256 verified)...")
+                do {
+                    try await SmartTurnController.shared.downloadAndLoad()
+                    cfg.useSmartTurn = true
+                    try? await store.saveConfig(cfg)
+                    print("Smart Turn v3.2 ready and enabled in config.")
+                } catch {
+                    fputs("Failed to download Smart Turn: \(error.localizedDescription)\n", stderr); exit(1)
+                }
+            case "voice-id", "voiceid", "speaker":
+                guard SpeakerVerifierController.isSupportedOnThisOS else {
+                    fputs("Voice ID requires macOS 15 or later.\n", stderr); exit(1)
+                }
+                print("Downloading WeSpeaker v2 CoreML (~8 MB)...")
+                let ok = await SpeakerVerifierController.shared.downloadModelIfNeeded { print("  \($0)") }
+                if ok {
+                    cfg.useVoiceID = true
+                    try? await store.saveConfig(cfg)
+                    print("Voice ID model ready and enabled in config.")
+                } else {
+                    fputs("Failed to download Voice ID model.\n", stderr); exit(1)
+                }
+            default:
+                print("Usage: glide voice-setup <silero|aec|smart-turn|voice-id>")
+                print("  silero      Download ~2 MB CoreML Silero VAD")
+                print("  aec         Download ~19 MB LocalVQE neural AEC (macOS 14.2+)")
+                print("  smart-turn  Download ~16 MB Smart Turn v3.2 prosodic end-of-turn (SHA-256 verified)")
+                print("  voice-id    Download ~8 MB WeSpeaker v2 speaker verification (macOS 15+)")
+            }
+
         case "memory":
             let subCmd = filtered.first ?? "list"
             switch subCmd {
@@ -485,6 +566,8 @@ struct GlideCLI {
           ask <question>            Ask about the current screen (zero pixels by default)
           guide <target>            Highlight a control without clicking
           approve <dsl-line>        Execute a pending command with stale-target re-check
+          undo                      Rewind the last multi-step task (tabs, typed text, prior app)
+          watch <condition|cancel>  Start or cancel a zero-token local screen watcher
           snapshot [--ocr]          Print compact numbered AX (+ optional Vision OCR) digest
           numbers [on|off]          Toggle Vimium-style numbered hint overlay
           tile [app] <layout>       Tile window (left, right, top-left, maximize, center, next-display, ...)
@@ -493,6 +576,7 @@ struct GlideCLI {
           replay                    Print six-clock timing & token telemetry table
           doctor                    Check macOS permissions, daemon, Ollama, STT, and API keys
           stt-setup [model]         Download & compile FluidAudio ANE model (ultra, phonon2, redux, v2, v3, ja, 110m)
+          voice-setup <feature>     Download & enable opt-in voice upgrades (silero, aec, smart-turn, voice-id)
           transcribe <file>         Transcribe a local audio file on the Apple Neural Engine
           demo                      Run offline zero-permission Practice demo
           bench                     Run warm Tier-0 & Practice latency benchmark

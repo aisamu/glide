@@ -128,14 +128,16 @@ public struct ScreenElement: Codable, Sendable, Equatable, Identifiable {
     }
 
     /// Ultra-compact single-line representation to minimize prompt tokens (~8-14 tokens/node).
+    /// Always runs `SecretScrubber.scrub` (~50 ns fast-skip on normal UI labels) so secrets never enter prompts.
     public func compactLine() -> String {
         var out = "[\(index)] \(compactRole)"
-        let cleanLabel = label.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
+        let rawLabel = label.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
+        let cleanLabel = SecretScrubber.scrub(rawLabel)
         if !cleanLabel.isEmpty {
             out += " \"\(cleanLabel.prefix(64))\""
         }
-        if !isSecure, let val = value, !val.isEmpty, val != cleanLabel {
-            let cleanVal = val.replacingOccurrences(of: "\n", with: " ").prefix(48)
+        if !isSecure, let val = value, !val.isEmpty, val != rawLabel {
+            let cleanVal = SecretScrubber.scrub(val.replacingOccurrences(of: "\n", with: " ")).prefix(48)
             out += " val=\"\(cleanVal)\""
         }
         if isFocused { out += " *focus" }

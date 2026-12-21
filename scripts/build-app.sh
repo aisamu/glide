@@ -54,7 +54,9 @@ fi
 
 # Portable Apple Silicon baseline (apple-m1) for distributed builds so newer build hosts
 # do not emit instructions that SIGILL on M1. Opt in locally with GLIDE_NATIVE_CPU=1.
-CC_FLAGS=(-Xcc -O3)
+# Also remap build root paths so host workspace directories are never embedded in release binaries.
+CC_FLAGS=(-Xcc -O3 -Xcc "-ffile-prefix-map=${ROOT_DIR}=." -Xcxx "-ffile-prefix-map=${ROOT_DIR}=.")
+SWIFTC_FLAGS=(-Xswiftc -debug-prefix-map -Xswiftc "${ROOT_DIR}=." -Xswiftc -file-prefix-map -Xswiftc "${ROOT_DIR}=.")
 if [[ "$ARCH" == "arm64" ]]; then
   if [[ "${GLIDE_NATIVE_CPU:-0}" == "1" ]]; then
     CC_FLAGS+=(-Xcc -mcpu=native)
@@ -64,7 +66,7 @@ if [[ "$ARCH" == "arm64" ]]; then
 fi
 
 echo "Building Glide $VERSION ($BUILD_NUMBER) for $ARCH using $SWIFT..."
-"$SWIFT" build -c release "${CC_FLAGS[@]}" "${CXX_FLAGS[@]}"
+"$SWIFT" build -c release "${CC_FLAGS[@]}" "${SWIFTC_FLAGS[@]}" "${CXX_FLAGS[@]}"
 
 BIN_DIR="$("$SWIFT" build -c release --show-bin-path)"
 
@@ -73,6 +75,9 @@ mkdir -p "$MACOS_DIR" "$RESOURCES/bin"
 
 cp "$BIN_DIR/GlideApp" "$MACOS_DIR/GlideApp"
 cp "$BIN_DIR/glide" "$RESOURCES/bin/glide"
+if command -v strip >/dev/null 2>&1; then
+  strip -x "$MACOS_DIR/GlideApp" "$RESOURCES/bin/glide" || true
+fi
 for bundle in "$BIN_DIR"/*.bundle; do
   [[ -e "$bundle" ]] && cp -R "$bundle" "$RESOURCES/"
 done
@@ -109,6 +114,8 @@ cat > "$CONTENTS/Info.plist" <<PLIST
   <true/>
   <key>NSMicrophoneUsageDescription</key>
   <string>Glide uses the microphone for local voice commands and live voice sessions.</string>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>Glide uses optional system-audio loopback only when Neural Echo Cancellation is enabled to cancel laptop speaker playback locally.</string>
   <key>NSSpeechRecognitionUsageDescription</key>
   <string>Glide uses on-device speech recognition to turn your voice commands into text locally.</string>
   <key>NSAppleEventsUsageDescription</key>

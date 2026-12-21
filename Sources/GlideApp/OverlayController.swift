@@ -6,6 +6,7 @@ import SwiftUI
 @MainActor
 final class OverlayController: OverlaySink, DaemonUIHandler {
     let model = OverlayModel()
+    var onAgentWorkingChanged: ((Bool) -> Void)?
     private var pillPanel: NSPanel?
     private var canvasPanel: NSPanel?
     private let engine: EscalationEngine
@@ -133,7 +134,9 @@ final class OverlayController: OverlaySink, DaemonUIHandler {
     func stopAll() {
         voice.stop(commit: false)
         speaker.stop()
+        LocalWatcherManager.shared.cancelAll()
         model.isWorking = false
+        onAgentWorkingChanged?(false)
         model.pendingCommand = nil
         model.pendingReason = nil
         earlyTranscriptNormalized = nil
@@ -207,6 +210,14 @@ final class OverlayController: OverlaySink, DaemonUIHandler {
             guard let self else { return }
             self.model.transcript = ""
             self.handleSpokenFinal(text)
+        }
+        voice.onSpeakerRejected = { [weak self] score in
+            self?.model.replyText = String(format: "Voice ID ignored non-owner speech (%.2f).", score)
+        }
+        LocalWatcherManager.shared.onStatusChange = { [weak self] summary in
+            if let summary {
+                self?.model.replyText = summary
+            }
         }
         voice.onStateChange = { [weak self] listening in
             self?.model.isListening = listening
@@ -316,6 +327,7 @@ final class OverlayController: OverlaySink, DaemonUIHandler {
         await MainActor.run {
             self.model.statusTitle = title
             self.model.isWorking = active
+            self.onAgentWorkingChanged?(active)
         }
     }
 

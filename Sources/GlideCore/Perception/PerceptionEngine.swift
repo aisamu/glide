@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
+@preconcurrency import Vision
 
 public struct ScreenObservation: Sendable {
     public var snapshot: ScreenSnapshot
@@ -8,6 +9,23 @@ public struct ScreenObservation: Sendable {
     public var usedROI: Bool
     public var unchanged: Bool
     public var durationMs: Double
+    public var redactedRegions: Int
+
+    public init(
+        snapshot: ScreenSnapshot,
+        jpegData: Data? = nil,
+        usedROI: Bool = false,
+        unchanged: Bool = false,
+        durationMs: Double = 0,
+        redactedRegions: Int = 0
+    ) {
+        self.snapshot = snapshot
+        self.jpegData = jpegData
+        self.usedROI = usedROI
+        self.unchanged = unchanged
+        self.durationMs = durationMs
+        self.redactedRegions = redactedRegions
+    }
 }
 
 /// Caches main display bounds without hopping to `MainActor` on every observation.
@@ -56,6 +74,9 @@ public actor PerceptionEngine {
     private var previousFrame: CapturedFrame?
     private var previousHash: UInt64?
     private var previousTiles: [UInt64]?
+    private var cachedObservations: [VNRecognizedTextObservation] = []
+    private var cachedObservationsBounds: ScreenRect?
+    private var cachedObservationsTimestamp: Date = .distantPast
 
     public init() {}
 
@@ -64,11 +85,61 @@ public actor PerceptionEngine {
         previousFrame = nil
         previousHash = nil
         previousTiles = nil
+        cachedObservations = []
+        cachedObservationsBounds = nil
+        cachedObservationsTimestamp = .distantPast
     }
 
     public func lastSnapshot() -> ScreenSnapshot? { previousSnapshot }
 
+    /// Finds exact substring bounding box on screen using cached Vision OCR observations (<0.5 ms when fresh)
+    /// or a fresh single-pass capture + ANE Vision OCR. Skips privacy-protected frontmost apps and secret lines.
+    public func findOCRText(
+        _ query: String,
+        config: GlideConfig,
+        nearPoint: CGPoint? = nil,
+        maxCacheAge: TimeInterval = 1.0
+    ) async -> OCRHit? {
+        if let front = AccessibilityReader.frontmostApp(),
+           PrivacyPolicy.isPrivacyProtected(
+               appName: front.localizedName ?? "",
+               bundleID: front.bundleIdentifier,
+               excludedBundleIDs: config.excludedBundleIDs
+           ) {
+            return nil
+        }
+        if !cachedObservations.isEmpty,
+           let bounds = cachedObservationsBounds,
+           Date().timeIntervalSince(cachedObservationsTimestamp) <= maxCacheAge {
+            if let hit = VisionOCR.searchObservations(
+                cachedObservations,
+                query: query,
+                displayBounds: bounds,
+                privacyShieldEnabled: true,
+                nearPoint: nearPoint
+            ) {
+                return hit
+            }
+        }
+        guard let captured = try? await ScreenCapturer.captureActiveDisplay(excludedBundleIDs: config.excludedBundleIDs),
+              let batch = try? await VisionOCR.recognizeObservationBatch(image: captured.image, fast: true) else {
+            return nil
+        }
+        let obs = batch.observations
+        cachedObservations = obs
+        cachedObservationsBounds = captured.displayBounds
+        cachedObservationsTimestamp = Date()
+        return VisionOCR.searchObservations(
+            obs,
+            query: query,
+            displayBounds: captured.displayBounds,
+            privacyShieldEnabled: true,
+            nearPoint: nearPoint
+        )
+    }
+
     /// Tier 1 / Tier 3 / Tier 5 observation — only captures pixels or runs OCR when explicitly needed.
+    /// Enforces Local Privacy Shield across AX, Vision OCR, and pixel redaction before JPEG encoding.
     public func observe(
         config: GlideConfig,
         includeOCR: Bool = false,
@@ -77,12 +148,23 @@ public actor PerceptionEngine {
         annotateSoM: Bool = false
     ) async -> ScreenObservation {
         let start = CFAbsoluteTimeGetCurrent()
-        let frontPid = AccessibilityReader.frontmostApp()?.processIdentifier ?? 0
+        let frontApp = AccessibilityReader.frontmostApp()
+        let frontPid = frontApp?.processIdentifier ?? 0
+        let frontName = frontApp?.localizedName ?? "Unknown"
+        let frontBundle = frontApp?.bundleIdentifier
+        let frontIsProtected = PrivacyPolicy.isPrivacyProtected(
+            appName: frontName,
+            bundleID: frontBundle,
+            excludedBundleIDs: config.excludedBundleIDs
+        )
+
         let ax: (app: String, bundleID: String?, pid: Int32, windowTitle: String, focusedIsSecure: Bool, elements: [ScreenElement])
-        if frontPid > 0, let cached = AXLiveCache.shared.cachedTree(for: frontPid) {
+        if frontIsProtected {
+            ax = (frontName, frontBundle, frontPid, "", true, [])
+        } else if frontPid > 0, let cached = AXLiveCache.shared.cachedTree(for: frontPid) {
             ax = (cached.appName, cached.bundleID, cached.pid, cached.windowTitle, cached.focusedIsSecure, cached.elements)
         } else {
-            ax = AccessibilityReader.readFrontmost()
+            ax = AccessibilityReader.readFrontmost(excludedBundleIDs: config.excludedBundleIDs)
             if ax.pid > 0 {
                 AXLiveCache.shared.store(AXLiveCache.CachedTree(
                     pid: ax.pid,
@@ -104,11 +186,13 @@ public actor PerceptionEngine {
         var unchanged = false
         var jpegData: Data? = nil
         var usedROI = false
+        var redactedRegions = 0
         var displayBounds = mainBounds.0
         var scaleFactor = mainBounds.1
 
         // Auto-enable OCR if the app returned suspiciously few AX elements (e.g. WebGL/game/canvas/unaccessible Electron).
-        let needsPixels = includeOCR || includeImage || (ax.elements.count < 2 && CGPreflightScreenCaptureAccess())
+        // Never capture OCR or pixels when a privacy-protected app (password manager / SecurityAgent / Glide) is frontmost.
+        let needsPixels = !frontIsProtected && (includeOCR || includeImage || (ax.elements.count < 2 && CGPreflightScreenCaptureAccess()))
 
         if needsPixels, let captured = try? await ScreenCapturer.captureActiveDisplay(excludedBundleIDs: config.excludedBundleIDs) {
             displayBounds = captured.displayBounds
@@ -130,17 +214,46 @@ public actor PerceptionEngine {
                 )
             }
 
-            if includeOCR || ax.elements.count < 4 {
-                if let ocrEls = try? await VisionOCR.recognize(image: captured.image, displayBounds: displayBounds, fast: true) {
-                    usedOCR = true
-                    merged = deduplicateMerge(primary: merged, secondary: ocrEls)
+            let wantOCR = includeOCR || ax.elements.count < 4
+            let wantImage = includeImage && (!unchanged || forceFullImage || previousFrame == nil)
+
+            // Single-pass Vision OCR shared between element extraction and pixel secret redaction.
+            var frameObservations: [VNRecognizedTextObservation]? = nil
+            if wantOCR || wantImage {
+                if let batch = try? await VisionOCR.recognizeObservationBatch(image: captured.image, fast: true) {
+                    let obs = batch.observations
+                    frameObservations = obs
+                    cachedObservations = obs
+                    cachedObservationsBounds = displayBounds
+                    cachedObservationsTimestamp = Date()
+                    if wantOCR {
+                        usedOCR = true
+                        let ocrEls = VisionOCR.elements(from: obs, displayBounds: displayBounds, privacyShieldEnabled: true)
+                        merged = deduplicateMerge(primary: merged, secondary: ocrEls)
+                    }
                 }
             }
 
             // Re-index elements deterministically top-to-bottom, left-to-right.
             merged = assignIndices(merged)
 
-            if includeImage && (!unchanged || forceFullImage || previousFrame == nil) {
+            if wantImage {
+                // Redact AXSecureTextField frames + Vision-OCR secret lines directly in pixels BEFORE SoM / JPEG encoding.
+                let secureRects = merged.filter(\.isSecure).map(\.frame)
+                let blockedPixelRects = PixelRedactor.pixelRects(
+                    forLogicalRects: secureRects,
+                    displayBounds: displayBounds,
+                    imageWidth: captured.image.width,
+                    imageHeight: captured.image.height
+                )
+                let redaction = PixelRedactor.redactImageWithObservations(
+                    captured.image,
+                    extraBlockedRects: blockedPixelRects,
+                    existingObservations: frameObservations
+                )
+                let safeImage = redaction.image
+                redactedRegions = redaction.redactedCount
+
                 let roi: ScreenRect?
                 if !forceFullImage, let u = diff.unionNormalizedRect, (u.width * u.height) < 0.55 {
                     roi = u
@@ -151,7 +264,7 @@ public actor PerceptionEngine {
                 let targetMaxW = usedROI ? min(512, config.maxImageWidth) : config.maxImageWidth
                 if annotateSoM && roi == nil {
                     // Downscale BEFORE drawing Set-of-Mark badges to avoid allocating/compositing a full Retina copy.
-                    let resized = ScreenCapturer.resize(image: captured.image, maxWidth: targetMaxW)
+                    let resized = ScreenCapturer.resize(image: safeImage, maxWidth: targetMaxW)
                     let annotated = ScreenCapturer.annotateSetOfMark(
                         image: resized,
                         elements: merged,
@@ -159,7 +272,7 @@ public actor PerceptionEngine {
                     )
                     jpegData = try? ScreenCapturer.encodeJPEGRaw(image: annotated, quality: config.jpegQuality)
                 } else {
-                    var imgToEncode = captured.image
+                    var imgToEncode = safeImage
                     if annotateSoM {
                         imgToEncode = ScreenCapturer.annotateSetOfMark(
                             image: imgToEncode,
@@ -200,7 +313,14 @@ public actor PerceptionEngine {
         )
         previousSnapshot = snap
         let elapsed = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
-        return ScreenObservation(snapshot: snap, jpegData: jpegData, usedROI: usedROI, unchanged: unchanged, durationMs: elapsed)
+        return ScreenObservation(
+            snapshot: snap,
+            jpegData: jpegData,
+            usedROI: usedROI,
+            unchanged: unchanged,
+            durationMs: elapsed,
+            redactedRegions: redactedRegions
+        )
     }
 
     /// Re-verifies that the target screen region hasn't changed since the snapshot was captured (stale-target guard).

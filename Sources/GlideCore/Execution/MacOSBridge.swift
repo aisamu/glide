@@ -5,8 +5,24 @@ import Foundation
 /// Always runs subprocesses with `SecretScrubber.sanitizedEnvironment()`.
 public enum MacOSBridge {
     public static func openApp(_ name: String) -> (ok: Bool, message: String) {
+        guard !name.contains("\0") else { return (false, "Refused unsafe app name.") }
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return (false, "Empty app name.") }
+        if trimmed.unicodeScalars.contains(where: { $0.value <= 0x1F || $0.value == 0x7F }) {
+            return (false, "Refused unsafe app name.")
+        }
+        let isSafeSystemAppPath = (trimmed.hasPrefix("/Applications/") || trimmed.hasPrefix("/System/Applications/"))
+            && trimmed.hasSuffix(".app")
+            && !trimmed.contains("..")
+            && !trimmed.contains("\\")
+        if !isSafeSystemAppPath && (trimmed.hasPrefix("-") || trimmed.contains("/") || trimmed.contains("\\") || trimmed.contains("..")) {
+            return (false, "Refused unsafe app path or flag '\(trimmed)'.")
+        }
+        let appBase = URL(fileURLWithPath: trimmed.lowercased()).deletingPathExtension().lastPathComponent
+        if PrivacyPolicy.isPrivacyProtected(appName: trimmed, bundleID: trimmed)
+            || PrivacyPolicy.isPrivacyProtected(appName: appBase, bundleID: appBase) {
+            return (false, "Refused opening protected app '\(trimmed)'.")
+        }
 
         // Handle special macOS folder aliases locally (like "downloads", "desktop", "documents").
         let folderAliases: [String: FileManager.SearchPathDirectory] = [
@@ -65,13 +81,27 @@ public enum MacOSBridge {
 
     public static func openURL(_ raw: String) -> (ok: Bool, message: String) {
         var str = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if str.unicodeScalars.contains(where: { $0.value <= 0x1F || $0.value == 0x7F }) {
+            return (false, "Refused URL with control characters.")
+        }
+        if SecretScrubber.containsSecretRawOrDecoded(str) {
+            return (false, "Refused opening URL containing a detected secret.")
+        }
+        let lowCompact = str.lowercased()
+        let blockedBare = ["javascript:", "vbscript:", "data:", "blob:", "view-source:", "file:", "chrome://", "edge://", "brave://", "about:", "shell:"]
+        if blockedBare.contains(where: { lowCompact.hasPrefix($0) }) {
+            return (false, "Refused disallowed URL scheme.")
+        }
         if !str.contains("://") {
             str = "https://" + str
         }
         guard let url = URL(string: str),
               let scheme = url.scheme?.lowercased(),
-              ["http", "https", "raycast", "x-apple.systempreferences", "mailto", "file", "shortcuts"].contains(scheme) else {
+              ["http", "https", "raycast", "x-apple.systempreferences", "shortcuts"].contains(scheme) else {
             return (false, "Refused invalid or disallowed URL scheme: \(raw)")
+        }
+        if (scheme == "http" || scheme == "https") && (url.user != nil || url.password != nil || (url.host ?? "").isEmpty) {
+            return (false, "Refused HTTP(S) URL with empty host or embedded credentials.")
         }
         let ok = NSWorkspace.shared.open(url)
         return (ok, ok ? "Opened \(str)." : "Failed to open \(str).")

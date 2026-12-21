@@ -26,6 +26,13 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         engine = EscalationEngine(store: store)
         overlay = OverlayController(engine: engine)
+        overlay.onAgentWorkingChanged = { [weak self] working in
+            guard let self else { return }
+            Task {
+                let cfg = await self.store.loadConfig()
+                self.inputMonitor.setAgentWorking(working, mouseKillEnabled: cfg.mouseMoveKillSwitch)
+            }
+        }
         overlay.setupPanels()
         overlay.showPill(expanded: false)
         AXLiveCache.shared.startObserving()

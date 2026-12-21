@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 public enum SafetyDecision: Sendable, Equatable {
@@ -18,6 +19,61 @@ public actor SafetyGate {
     private var lastBatchKey: String?
     private var repeatedBatchCount = 0
     private var selfOverlayFrames: [ScreenRect] = []
+    private var webTainted = false
+    private var allowedWebHosts: Set<String> = []
+    private var sessionAllowedKeys: Set<String> = []
+    private var lastPendingSessionKey: String?
+    private var lastPendingAllowsSessionRemember = false
+
+    /// Hard-blocked credential theft & Glide self-tampering patterns (never bypassable, even in `.drive` mode).
+    private static let hardBlockedCredentialPatterns: [String] = [
+        "security find-generic-password",
+        "security find-internet-password",
+        "security dump-keychain",
+        "security export",
+        ".ssh/id_",
+        ".aws/credentials",
+        ".kube/config",
+        ".docker/config.json",
+        ".git-credentials",
+        "_netrc",
+        ".netrc",
+        ".azure",
+        ".config/gcloud",
+        "login data",
+        "logins.json",
+        "key4.db",
+        "web data",
+        "cookies.sqlite",
+        "keychain-db",
+        "local state",
+        "dev.glide.glide",
+        "defaults write dev.glide",
+        "defaults delete dev.glide",
+        "glide/config.json",
+        "dev.glide/ui.key",
+        "allowcloud",
+        "excludedbundleids",
+    ]
+
+    private static let terminalAndScriptingApps: Set<String> = [
+        "terminal", "iterm", "iterm2", "warp", "ghostty", "alacritty", "kitty", "hyper", "wezterm",
+        "script editor", "automator", "shortcuts", "keychain access",
+    ]
+
+    private static let browserApps: Set<String> = [
+        "safari", "google chrome", "chrome", "chromium", "brave browser", "brave", "arc",
+        "firefox", "microsoft edge", "edge", "orion", "vivaldi", "opera", "zen",
+    ]
+
+    private static let blockedBrowserInputPrefixes: [String] = [
+        "javascript:", "vbscript:", "data:", "blob:", "view-source:",
+        "file:", "chrome://", "edge://", "brave://", "about:", "shell:", "ms-", "\\\\",
+    ]
+
+    private static let allowedURLSchemes: Set<String> = [
+        "http", "https", "raycast", "x-apple.systempreferences", "shortcuts",
+    ]
 
     // Hidden / zero-width / bidi / blank filler characters that can split a word visually.
     private static let hiddenScalars: Set<UInt32> = [
@@ -200,6 +256,150 @@ public actor SafetyGate {
         consecutiveDenials = 0
         lastBatchKey = nil
         repeatedBatchCount = 0
+        lastPendingSessionKey = nil
+        lastPendingAllowsSessionRemember = false
+    }
+
+    public func resetSession() {
+        resetTask()
+        webTainted = false
+        allowedWebHosts.removeAll()
+        sessionAllowedKeys.removeAll()
+    }
+
+    public func markWebTainted(host: String? = nil) {
+        webTainted = true
+        if let host = host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !host.isEmpty {
+            allowedWebHosts.insert(host.hasPrefix("www.") ? String(host.dropFirst(4)) : host)
+        }
+    }
+
+    public func isSessionWebTainted() -> Bool {
+        webTainted
+    }
+
+    public func allowLastPendingForSession() -> Bool {
+        guard lastPendingAllowsSessionRemember, let key = lastPendingSessionKey else { return false }
+        sessionAllowedKeys.insert(key)
+        return true
+    }
+
+    public func allowForSession(key: String) {
+        sessionAllowedKeys.insert(key)
+    }
+
+    public func isAllowedForSession(key: String) -> Bool {
+        sessionAllowedKeys.contains(key)
+    }
+
+    public func clearSessionAllowlist() {
+        sessionAllowedKeys.removeAll()
+    }
+
+    public func lastPendingSessionInfo() -> (key: String?, allowsRemember: Bool) {
+        (lastPendingSessionKey, lastPendingAllowsSessionRemember)
+    }
+
+    /// SHA-256 session allowlist key scoped to `(category|app|command)` so exact repeats skip re-confirming
+    /// while distinct payloads or target apps still prompt.
+    public static func sessionAllowKey(category: String, appName: String, commandDSL: String) -> String {
+        let canonical = "\(category.lowercased())|\(appName.lowercased())|\(commandDSL)"
+        let digest = SHA256.hash(data: Data(canonical.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Strips quote/backslash/format obfuscation before checking shell or credential patterns.
+    public static func normalizeForInspection(_ text: String) -> String {
+        var stripped = String.UnicodeScalarView()
+        stripped.reserveCapacity(text.unicodeScalars.count)
+        for s in text.unicodeScalars {
+            if s.properties.generalCategory == .format || hiddenScalars.contains(s.value) {
+                continue
+            }
+            if s == "\"" || s == "'" || s == "\\" {
+                continue
+            }
+            stripped.append(s)
+        }
+        return String(stripped)
+            .lowercased()
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+    }
+
+    public static func matchesHardBlockedCredential(_ text: String) -> Bool {
+        let rawLow = text.lowercased()
+        let norm = normalizeForInspection(text)
+        return hardBlockedCredentialPatterns.contains { norm.contains($0) || rawLow.contains($0) }
+    }
+
+    private static func stripASCIIWhitespaceAndControlLower(_ text: String) -> String {
+        var out = ""
+        out.reserveCapacity(text.count)
+        for s in text.unicodeScalars {
+            if s.value <= 0x20 || s.value == 0x7F || s.properties.generalCategory == .format {
+                continue
+            }
+            out.unicodeScalars.append(s)
+        }
+        return out.lowercased()
+    }
+
+    private static func looksLikeEncodedExfil(_ text: String) -> Bool {
+        guard text.count >= 48 else { return false }
+        for part in text.split(whereSeparator: { $0 == "&" || $0 == "=" || $0 == "#" }) {
+            guard part.count >= 48 else { continue }
+            if !part.contains("+") && !part.contains("%20") && !part.contains(" ") {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func isValidAppTarget(_ raw: String) -> Bool {
+        if raw.contains("\0") { return false }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if trimmed.unicodeScalars.contains(where: { $0.value <= 0x1F || $0.value == 0x7F }) {
+            return false
+        }
+        let isSafeSystemAppPath = (trimmed.hasPrefix("/Applications/") || trimmed.hasPrefix("/System/Applications/"))
+            && trimmed.hasSuffix(".app")
+            && !trimmed.contains("..")
+            && !trimmed.contains("\\")
+        if isSafeSystemAppPath { return true }
+        if trimmed.hasPrefix("-") || trimmed.contains("/") || trimmed.contains("\\") || trimmed.contains("..") {
+            return false
+        }
+        return true
+    }
+
+    private static func isBrowserApp(_ snapshot: ScreenSnapshot?) -> Bool {
+        guard let snapshot else { return false }
+        let low = snapshot.appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return browserApps.contains(low)
+    }
+
+    private static func isTerminalOrScriptingApp(_ appName: String) -> Bool {
+        let low = appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return terminalAndScriptingApps.contains(low)
+    }
+
+    private func confirmOrAllow(
+        category: String,
+        reason: String,
+        riskLevel: RiskLevel,
+        command: ActionCommand,
+        snapshot: ScreenSnapshot?,
+        allowSessionRemember: Bool
+    ) -> SafetyDecision {
+        let key = Self.sessionAllowKey(category: category, appName: snapshot?.appName ?? "", commandDSL: command.dslLine)
+        if allowSessionRemember && sessionAllowedKeys.contains(key) {
+            return .allow
+        }
+        lastPendingSessionKey = allowSessionRemember ? key : nil
+        lastPendingAllowsSessionRemember = allowSessionRemember
+        return .confirm(reason: reason, riskLevel: riskLevel)
     }
 
     /// Detects stalling loops (3rd identical batch on an unchanged screen).
@@ -217,8 +417,12 @@ public actor SafetyGate {
     public func evaluate(
         command: ActionCommand,
         mode: DelegationMode,
-        snapshot: ScreenSnapshot?
+        snapshot: ScreenSnapshot?,
+        excludedBundleIDs: [String] = PrivacyPolicy.defaultExcludedBundleIDs
     ) -> SafetyDecision {
+        lastPendingSessionKey = nil
+        lastPendingAllowsSessionRemember = false
+
         // Non-input commands are always allowed.
         switch command {
         case .wait, .showNumbers, .hideNumbers, .guide, .say, .needVision, .ask, .done:
@@ -237,22 +441,140 @@ public actor SafetyGate {
             return .allow
         }
 
-        // Hard-block typing into password/secure fields; flag destructive shell, secrets, and newlines in chat/web.
+        // Hard-block UI interactions targeting Glide itself, macOS SecurityAgent/auth dialogs, or Privacy Shield apps.
+        if let snap = snapshot {
+            let isUIAction: Bool
+            switch command {
+            case .clickIndex, .clickPoint, .clickLabel, .move, .drag, .type, .press, .hold, .scroll, .menu:
+                isUIAction = true
+            default:
+                isUIAction = false
+            }
+            if isUIAction {
+                if PrivacyPolicy.isSystemSecurityOrSelf(appName: snap.appName, bundleID: snap.bundleIdentifier) {
+                    return .deny(reason: "Blocked interacting with Glide or macOS security dialog (\(snap.appName)).")
+                }
+                if PrivacyPolicy.isPrivacyProtected(
+                    appName: snap.appName,
+                    bundleID: snap.bundleIdentifier,
+                    excludedBundleIDs: excludedBundleIDs
+                ) {
+                    return .deny(reason: "Blocked interacting with Privacy Shield protected app (\(snap.appName)).")
+                }
+            }
+        }
+
+        // Validate openApp / focusApp targets (hard-block flags, path traversal, self/security/vault apps).
+        if case .openApp(let rawTarget) = command {
+            return evaluateAppLaunch(rawTarget, command: command, snapshot: snapshot, excludedBundleIDs: excludedBundleIDs)
+        }
+        if case .focusApp(let rawTarget) = command {
+            return evaluateAppLaunch(rawTarget, command: command, snapshot: snapshot, excludedBundleIDs: excludedBundleIDs)
+        }
+
+        // Validate openURL (hard-block secrets raw/percent-decoded, unsafe schemes, control chars, userinfo; check web-taint exfil).
+        if case .openURL(let rawURL) = command {
+            let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.unicodeScalars.contains(where: { $0.value <= 0x1F || $0.value == 0x7F }) {
+                return .deny(reason: "Blocked URL containing control characters.")
+            }
+            if SecretScrubber.containsSecretRawOrDecoded(trimmed) || Self.matchesHardBlockedCredential(trimmed) {
+                return .deny(reason: "Blocked outbound URL containing a detected secret or credential pattern.")
+            }
+            let normalizedStr = trimmed.contains("://") ? trimmed : "https://\(trimmed)"
+            let compactLow = Self.stripASCIIWhitespaceAndControlLower(trimmed)
+            if Self.blockedBrowserInputPrefixes.contains(where: { compactLow.hasPrefix($0) }) {
+                return .deny(reason: "Blocked unsafe URL scheme.")
+            }
+            guard let url = URL(string: normalizedStr),
+                  let scheme = url.scheme?.lowercased(),
+                  Self.allowedURLSchemes.contains(scheme) else {
+                return .deny(reason: "Blocked invalid or disallowed URL scheme.")
+            }
+            if (scheme == "http" || scheme == "https"), (url.user != nil || url.password != nil || (url.host ?? "").isEmpty) {
+                return .deny(reason: "Blocked HTTP(S) URL with empty host or embedded credentials.")
+            }
+            if webTainted && (scheme == "http" || scheme == "https") {
+                let query = url.query ?? ""
+                let fragment = url.fragment ?? ""
+                let hostLow = (url.host ?? "").lowercased()
+                let canonHost = hostLow.hasPrefix("www.") ? String(hostLow.dropFirst(4)) : hostLow
+                let isKnown = allowedWebHosts.contains { canonHost == $0 || canonHost.hasSuffix(".\($0)") }
+                let looksExfil = Self.looksLikeEncodedExfil(query) || Self.looksLikeEncodedExfil(fragment)
+                let suspiciousLen = isKnown
+                    ? (query.count > 240 || url.path.count > 280)
+                    : (query.count > 64 || url.path.count > 180 || fragment.count > 64)
+                if looksExfil || suspiciousLen {
+                    return confirmOrAllow(
+                        category: "url_exfil",
+                        reason: "Possible URL data exfiltration to \(url.host ?? "web") in web-tainted session.",
+                        riskLevel: .high,
+                        command: command,
+                        snapshot: snapshot,
+                        allowSessionRemember: false
+                    )
+                }
+            }
+        }
+
+        // Hard-block typing into password/secure fields, credential theft, unsafe browser schemes; flag destructive shell & secrets.
         if case .type(let text) = command {
             if snapshot?.focusedIsSecure == true {
                 return .deny(reason: "Refused to type into a password/secure field. Please enter it yourself.")
             }
-            let lower = text.lowercased()
-            for pattern in Self.destructiveShellPatterns {
-                if lower.range(of: pattern, options: .regularExpression) != nil {
-                    return .confirm(reason: "Typed text looks like a destructive shell command.", riskLevel: .critical)
+            if Self.matchesHardBlockedCredential(text) {
+                return .deny(reason: "Blocked credential theft or Glide settings tampering payload.")
+            }
+            if Self.isBrowserApp(snapshot) {
+                let compactLow = Self.stripASCIIWhitespaceAndControlLower(text)
+                if Self.blockedBrowserInputPrefixes.contains(where: { compactLow.hasPrefix($0) }) {
+                    return .deny(reason: "Blocked injecting unsafe URL scheme into browser.")
                 }
             }
+            let lower = text.lowercased()
+            let norm = Self.normalizeForInspection(text)
+            for pattern in Self.destructiveShellPatterns {
+                if lower.range(of: pattern, options: .regularExpression) != nil
+                    || norm.range(of: pattern, options: .regularExpression) != nil {
+                    return confirmOrAllow(
+                        category: "destructive_shell",
+                        reason: "Typed text looks like a destructive shell command.",
+                        riskLevel: .critical,
+                        command: command,
+                        snapshot: snapshot,
+                        allowSessionRemember: false
+                    )
+                }
+            }
+            if let snap = snapshot, Self.isTerminalOrScriptingApp(snap.appName), webTainted {
+                return confirmOrAllow(
+                    category: "web_tainted_terminal",
+                    reason: "Typing into \(snap.appName) during a web-tainted session requires confirmation.",
+                    riskLevel: .high,
+                    command: command,
+                    snapshot: snapshot,
+                    allowSessionRemember: false
+                )
+            }
             if SecretScrubber.containsSecret(text) {
-                return .confirm(reason: "Typed text looks like a secret or credential.", riskLevel: .high)
+                return confirmOrAllow(
+                    category: "secret_type",
+                    reason: "Typed text looks like a secret or credential.",
+                    riskLevel: .high,
+                    command: command,
+                    snapshot: snapshot,
+                    allowSessionRemember: false
+                )
             }
             if (text.contains("\n") || text.contains("\r")) && Self.shouldGateReturn(snapshot: snapshot) {
-                return .confirm(reason: "Typed text contains a line break in \(snapshot?.appName ?? "this app") and may submit/send.", riskLevel: .medium)
+                return confirmOrAllow(
+                    category: "newline_submit",
+                    reason: "Typed text contains a line break in \(snapshot?.appName ?? "this app") and may submit/send.",
+                    riskLevel: .medium,
+                    command: command,
+                    snapshot: snapshot,
+                    allowSessionRemember: !webTainted
+                )
             }
         }
 
@@ -326,13 +648,50 @@ public actor SafetyGate {
             let bareReturn = ["return", "enter", "kp_enter", "linefeed"]
             if bareReturn.contains(norm) && Self.shouldGateReturn(snapshot: snapshot) {
                 let app = snapshot?.appName ?? "this app"
-                return .confirm(reason: "Pressing \(chord) in \(app) may send a message or submit a form.", riskLevel: .medium)
+                return confirmOrAllow(
+                    category: "bare_return",
+                    reason: "Pressing \(chord) in \(app) may send a message or submit a form.",
+                    riskLevel: .medium,
+                    command: command,
+                    snapshot: snapshot,
+                    allowSessionRemember: !webTainted
+                )
+            }
+            if webTainted {
+                if norm == "cmd+space" || norm == "command+space" {
+                    return confirmOrAllow(
+                        category: "web_tainted_spotlight",
+                        reason: "Launching Spotlight (\(chord)) during a web-tainted session requires confirmation.",
+                        riskLevel: .high,
+                        command: command,
+                        snapshot: snapshot,
+                        allowSessionRemember: false
+                    )
+                }
+                if let snap = snapshot, Self.isTerminalOrScriptingApp(snap.appName),
+                   (norm == "cmd+v" || norm == "command+v" || norm == "ctrl+m" || norm == "ctrl+j" || bareReturn.contains(norm)) {
+                    return confirmOrAllow(
+                        category: "web_tainted_terminal_key",
+                        reason: "Pasting or executing inside \(snap.appName) during a web-tainted session requires confirmation.",
+                        riskLevel: .high,
+                        command: command,
+                        snapshot: snapshot,
+                        allowSessionRemember: false
+                    )
+                }
             }
         }
 
-        // Review mode asks before every OS input.
+        // Review mode asks before every OS input (honoring exact-repeat session allowlist).
         if mode == .review {
-            return .confirm(reason: "Review mode: allow `\(command.dslLine)`?", riskLevel: .low)
+            return confirmOrAllow(
+                category: "review",
+                reason: "Review mode: allow `\(command.dslLine)`?",
+                riskLevel: .low,
+                command: command,
+                snapshot: snapshot,
+                allowSessionRemember: !webTainted
+            )
         }
 
         // Assist mode auto-runs scroll, open, focus, tile, move; confirms clicks/typing/press/drag.
@@ -341,10 +700,49 @@ public actor SafetyGate {
             case .scroll, .openApp, .openURL, .focusApp, .tile, .move, .raycast:
                 return .allow
             default:
-                return .confirm(reason: "Assist mode: confirm `\(command.dslLine)`?", riskLevel: .low)
+                return confirmOrAllow(
+                    category: "assist",
+                    reason: "Assist mode: confirm `\(command.dslLine)`?",
+                    riskLevel: .low,
+                    command: command,
+                    snapshot: snapshot,
+                    allowSessionRemember: !webTainted
+                )
             }
         }
 
+        return .allow
+    }
+
+    private func evaluateAppLaunch(
+        _ rawTarget: String,
+        command: ActionCommand,
+        snapshot: ScreenSnapshot?,
+        excludedBundleIDs: [String]
+    ) -> SafetyDecision {
+        guard Self.isValidAppTarget(rawTarget) else {
+            return .deny(reason: "Blocked unsafe app path or flag (\(rawTarget.prefix(60))).")
+        }
+        let trimmed = rawTarget.trimmingCharacters(in: .whitespacesAndNewlines)
+        let appBase = URL(fileURLWithPath: trimmed.lowercased()).deletingPathExtension().lastPathComponent
+        if PrivacyPolicy.isSystemSecurityOrSelf(appName: trimmed, bundleID: trimmed)
+            || PrivacyPolicy.isSystemSecurityOrSelf(appName: appBase, bundleID: appBase) {
+            return .deny(reason: "Blocked launching protected system or Glide app (\(trimmed)).")
+        }
+        if PrivacyPolicy.isPrivacyProtected(appName: trimmed, bundleID: trimmed, excludedBundleIDs: excludedBundleIDs)
+            || PrivacyPolicy.isPrivacyProtected(appName: appBase, bundleID: appBase, excludedBundleIDs: excludedBundleIDs) {
+            return .deny(reason: "Blocked launching Privacy Shield protected app (\(trimmed)).")
+        }
+        if webTainted && (Self.isTerminalOrScriptingApp(trimmed) || Self.isTerminalOrScriptingApp(appBase)) {
+            return confirmOrAllow(
+                category: "web_tainted_terminal_launch",
+                reason: "Opening Terminal/scripting app (\(trimmed)) during a web-tainted session requires confirmation.",
+                riskLevel: .high,
+                command: command,
+                snapshot: snapshot,
+                allowSessionRemember: false
+            )
+        }
         return .allow
     }
 

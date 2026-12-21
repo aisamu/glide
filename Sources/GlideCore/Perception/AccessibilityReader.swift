@@ -46,7 +46,8 @@ public enum AccessibilityReader {
     public static func readFrontmost(
         maxNodes: Int = 180,
         maxDepth: Int = 10,
-        includeStaticText: Bool = true
+        includeStaticText: Bool = true,
+        excludedBundleIDs: [String] = PrivacyPolicy.defaultExcludedBundleIDs
     ) -> (app: String, bundleID: String?, pid: Int32, windowTitle: String, focusedIsSecure: Bool, elements: [ScreenElement]) {
         guard let app = frontmostApp() else {
             return ("Unknown", nil, 0, "", false, [])
@@ -57,7 +58,8 @@ public enum AccessibilityReader {
             bundleID: app.bundleIdentifier,
             maxNodes: maxNodes,
             maxDepth: maxDepth,
-            includeStaticText: includeStaticText
+            includeStaticText: includeStaticText,
+            excludedBundleIDs: excludedBundleIDs
         )
     }
 
@@ -67,8 +69,12 @@ public enum AccessibilityReader {
         bundleID: String?,
         maxNodes: Int = 180,
         maxDepth: Int = 10,
-        includeStaticText: Bool = true
+        includeStaticText: Bool = true,
+        excludedBundleIDs: [String] = PrivacyPolicy.defaultExcludedBundleIDs
     ) -> (app: String, bundleID: String?, pid: Int32, windowTitle: String, focusedIsSecure: Bool, elements: [ScreenElement]) {
+        if PrivacyPolicy.isPrivacyProtected(appName: appName, bundleID: bundleID, excludedBundleIDs: excludedBundleIDs) {
+            return (appName, bundleID, pid, "", true, [])
+        }
         let appEl = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appEl, 0.25)
 
