@@ -58,7 +58,7 @@ struct GlideCLI {
             print("  Screen Recording : \(perms.screenRecording ? "OK" : "MISSING -> \(PermissionManager.settingsURLs["screenRecording"]!)")")
             print("  Microphone       : \(perms.microphone ? "OK" : "optional -> \(PermissionManager.settingsURLs["microphone"]!)")")
             print("  Speech Recog.    : \(perms.speechRecognition ? "OK" : "optional -> \(PermissionManager.settingsURLs["speechRecognition"]!)")")
-            print("  Input Monitoring : \(perms.inputMonitoring ? "OK" : "optional (Esc-Esc stop)")")
+            print("  Input Monitoring : \(perms.inputMonitoring ? "OK" : "MISSING for the app's hotkeys (⌃Space talk, ⌃⌥Space pill, Esc-Esc stop) -> \(PermissionManager.settingsURLs["inputMonitoring"]!)")")
             print("API Keys (presence only):")
             for v in ["anthropic", "openai", "gemini", "openrouter", "groq"] {
                 print("  \(v.padding(toLength: 16, withPad: " ", startingAt: 0)) : \(KeychainStore.resolveAPIKey(vendor: v) != nil ? "set" : "-")")

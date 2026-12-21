@@ -77,6 +77,13 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate {
             Task { @MainActor in self?.overlay.stopPTT() }
         }
         inputMonitor.start()
+        if !inputMonitor.isActive {
+            overlay.model.replyText = "Hotkeys off: allow Glide under Input Monitoring in System Settings, then relaunch Glide."
+        }
+        if !PermissionManager.check(promptAccessibility: true).accessibility {
+            overlay.model.replyText += (overlay.model.replyText.isEmpty ? "" : " ")
+                + "Actions need Accessibility: allow Glide there too."
+        }
 
         buildMenuBar()
     }

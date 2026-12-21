@@ -15,6 +15,8 @@ public final class GlobalInputMonitor: @unchecked Sendable {
     public var onToggleOverlay: (@Sendable () -> Void)?
     public var onPTTStart: (@Sendable () -> Void)?
     public var onPTTStop: (@Sendable () -> Void)?
+    /// False until the event tap is installed; every hotkey above is dead while false.
+    public private(set) var isActive = false
 
     private struct MouseKillState: Sendable {
         var agentWorking = false
@@ -47,7 +49,11 @@ public final class GlobalInputMonitor: @unchecked Sendable {
     }
 
     public func start() {
-        guard CGPreflightListenEventAccess() else { return }
+        guard CGPreflightListenEventAccess() else {
+            // Lists Glide under Input Monitoring and prompts once; the tap needs a relaunch after the grant.
+            _ = CGRequestListenEventAccess()
+            return
+        }
         let mask = (1 << CGEventType.keyDown.rawValue)
             | (1 << CGEventType.keyUp.rawValue)
             | (1 << CGEventType.flagsChanged.rawValue)
@@ -72,6 +78,7 @@ public final class GlobalInputMonitor: @unchecked Sendable {
         runLoopSource = source
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         CGEvent.tapEnable(tap: tap, enable: true)
+        isActive = true
     }
 
     public func stop() {
@@ -83,6 +90,7 @@ public final class GlobalInputMonitor: @unchecked Sendable {
         }
         eventTap = nil
         runLoopSource = nil
+        isActive = false
     }
 
     private func handle(type: CGEventType, event: CGEvent) {
